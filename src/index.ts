@@ -35,6 +35,7 @@ import {
 export * from './shared/index.js';
 export * from './storage/index.js';
 export * from './core/index.js';
+export * from './engines/index.js';
 
 export interface CreateSadockOrchestratorOptions {
   homeDir?: string;
