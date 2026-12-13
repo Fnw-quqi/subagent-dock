@@ -1,0 +1,361 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { DashboardStore } from '../../src/ui/client/store.js';
+import {
+  DashboardTransportError,
+  WebLoopbackDashboardTransport,
+  stripLaunchCodeFromLocation,
+} from '../../src/ui/client/transport.js';
+import {
+  UI_MAX_LOG_ENTRIES,
+  type AppConfigView,
+  type AppJobLogsRequest,
+  type AppJobLogsResponse,
+  type AppSnapshot,
+  type IDashboardTransport,
+  type JobLogEntry,
+  type LiveStreamEvent,
+  type UiSafeConfig,
+} from '../../src/ui/client/types.js';
+
+function response(status: number, payload: unknown) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => payload,
+  };
+}
+
+const snapshot = (version = 1): AppSnapshot => ({
+  snapshot_version: version,
+  jobs: [],
+  slots: { active: 0, queued: 0 },
+} as unknown as AppSnapshot);
+
+class MemoryEventSource {
+  readonly listeners = new Map<string, (event: Event) => void>();
+  onerror: ((event: Event) => unknown) | null = null;
+  closed = false;
+
+  addEventListener(type: string, listener: (event: Event) => void): void {
+    this.listeners.set(type, listener);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+
+  dispatch(type: string, data = ''): void {
+    this.listeners.get(type)?.({ data } as MessageEvent<string>);
+  }
+}
+
+test('stripLaunchCodeFromLocation erases #code synchronously and preserves the URL path/query', () => {
+  const replacements: Array<{ data: unknown; unused: string; url: string | URL | null | undefined }> = [];
+  const code = stripLaunchCodeFromLocation(
+    { hash: '#code=test123', pathname: '/dashboard', search: '?view=jobs' },
+    { replaceState: (data, unused, url) => replacements.push({ data, unused, url }) },
+  );
+
+  assert.equal(code, 'test123');
+  assert.deepEqual(replacements, [{ data: null, unused: '', url: '/dashboard?view=jobs' }]);
+
+  const unrelatedReplacements: Array<{ data: unknown; unused: string; url: string | URL | null | undefined }> = [];
+  const unrelatedLocation = { hash: '#state=keep-me', pathname: '/dashboard', search: '?tab=settings' };
+  assert.equal(stripLaunchCodeFromLocation(unrelatedLocation, {
+    replaceState: (data, unused, url) => unrelatedReplacements.push({ data, unused, url }),
+  }), null);
+  assert.equal(unrelatedReplacements.length, 0);
+  assert.equal(unrelatedLocation.hash, '#state=keep-me');
+  assert.equal(stripLaunchCodeFromLocation(
+    { hash: '', pathname: '/dashboard', search: '' },
+    { replaceState: (data, unused, url) => unrelatedReplacements.push({ data, unused, url }) },
+  ), null);
+  assert.equal(unrelatedReplacements.length, 0);
+});
+
+test('web transport exchanges the launch code once, authenticates API and ticket requests in memory, and clears token on 401', async () => {
+  const requests: Array<{ url: string; init: RequestInit }> = [];
+  const streams: MemoryEventSource[] = [];
+  let rejectApiRequests = false;
+  const transport = new WebLoopbackDashboardTransport({
+    location: { hash: '#code=test123', pathname: '/dashboard', search: '?mode=local' },
+    history: { replaceState: () => undefined },
+    fetchImpl: async (url, init) => {
+      requests.push({ url, init });
+      if (url === '/auth/exchange') {
+        assert.equal(init.method, 'POST');
+        assert.deepEqual(JSON.parse(String(init.body)), { code: 'test123' });
+        return response(200, { data: { bearerToken: 'memory-token' } });
+      }
+      if (url === '/api/v1/sse/ticket') {
+        return response(200, { data: { ticket: 'ticket +/value' } });
+      }
+      if (url.startsWith('/api/v1/app/snapshot')) {
+        return rejectApiRequests
+          ? response(401, { error: { code: 'UNAUTHORIZED', message: 'expired' } })
+          : response(200, { data: snapshot(7) });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    },
+    eventSourceFactory: (url) => {
+      assert.equal(url, '/api/v1/sse/events?ticket=ticket%20%2B%2Fvalue');
+      const stream = new MemoryEventSource();
+      streams.push(stream);
+      return stream;
+    },
+  });
+
+  await transport.connect();
+  assert.equal(transport.getAuthState(), 'authenticated');
+  assert.equal(transport.getConnectionState(), 'live_sse');
+  assert.equal(streams.length, 1);
+  assert.deepEqual(requests.map(({ url }) => url), ['/auth/exchange', '/api/v1/sse/ticket']);
+  const ticketRequestHeaders = requests[1]?.init.headers as Record<string, string>;
+  assert.equal(ticketRequestHeaders['x-sadock-token'], 'memory-token');
+  assert.equal((requests[0]?.init.headers as Record<string, string>)['x-sadock-token'], undefined);
+
+  const fetched = await transport.fetchSnapshot(6);
+  assert.equal(fetched.snapshot_version, 7);
+  const snapshotRequest = requests[2];
+  assert.equal(snapshotRequest?.url, '/api/v1/app/snapshot?since_version=6');
+  assert.equal((snapshotRequest?.init.headers as Record<string, string>)['x-sadock-token'], 'memory-token');
+
+  rejectApiRequests = true;
+  await assert.rejects(transport.fetchSnapshot(), (error: unknown) => {
+    assert.ok(error instanceof DashboardTransportError);
+    assert.equal(error.status, 401);
+    return true;
+  });
+  assert.equal(transport.getAuthState(), 'needs_code');
+  assert.equal(transport.getConnectionState(), 'disconnected');
+  const requestCountAtExpiry = requests.length;
+  await assert.rejects(transport.fetchSnapshot(), { code: 'UNAUTHORIZED', status: 401 });
+  assert.equal(requests.length, requestCountAtExpiry, 'cleared token prevents any further API request');
+  transport.dispose();
+});
+
+test('daemon_stopping closes SSE and polling fallback follows ordinary onerror', async () => {
+  const makeTransport = () => {
+    const streams: MemoryEventSource[] = [];
+    const transport = new WebLoopbackDashboardTransport({
+      location: { hash: '#code=one-shot', pathname: '/', search: '' },
+      history: { replaceState: () => undefined },
+      fetchImpl: async (url) => {
+        if (url === '/auth/exchange') return response(200, { data: { token: 'token' } });
+        if (url === '/api/v1/sse/ticket') return response(200, { data: { ticket: 't' } });
+        throw new Error(`Unexpected request: ${url}`);
+      },
+      eventSourceFactory: () => {
+        const stream = new MemoryEventSource();
+        streams.push(stream);
+        return stream;
+      },
+    });
+    return { transport, streams };
+  };
+
+  const stopped = makeTransport();
+  const observed: LiveStreamEvent[] = [];
+  stopped.transport.subscribeLiveEvents((event) => observed.push(event));
+  await stopped.transport.connect();
+  stopped.streams[0]?.dispatch('daemon_stopping', JSON.stringify({ reason: 'shutdown requested' }));
+  assert.equal(stopped.streams[0]?.closed, true);
+  assert.equal(stopped.transport.getConnectionState(), 'daemon_stopped');
+  assert.ok(observed.some((event) => event.type === 'daemon_stopping' && event.reason === 'shutdown requested'));
+  stopped.transport.dispose();
+
+  const fallback = makeTransport();
+  await fallback.transport.connect();
+  const liveStream = fallback.streams[0];
+  assert.equal(fallback.transport.getConnectionState(), 'live_sse');
+  liveStream?.onerror?.(new Event('error'));
+  assert.equal(liveStream?.closed, true);
+  assert.equal(fallback.transport.getConnectionState(), 'polling');
+  fallback.transport.dispose();
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function fakeTransport(overrides: Partial<IDashboardTransport> = {}): IDashboardTransport {
+  const listeners = new Set<(event: LiveStreamEvent) => void>();
+  const defaultConfig = {} as UiSafeConfig;
+  const defaults: IDashboardTransport = {
+    mode: 'web',
+    getAuthState: () => 'authenticated',
+    getConnectionState: () => 'polling',
+    connect: async () => undefined,
+    dispose: () => undefined,
+    submitLaunchCode: async () => undefined,
+    fetchSnapshot: async () => snapshot(),
+    fetchJobLogs: async () => ({ entries: [], has_more: false, modified_files: [], attempts: [] } as unknown as AppJobLogsResponse),
+    performJobAction: async () => ({} as never),
+    fetchConfig: async () => ({ config: defaultConfig, engines: [] } as unknown as AppConfigView),
+    saveConfig: async () => ({ config: defaultConfig } as never),
+    probeEngines: async () => ({ engines: [] } as never),
+    subscribeLiveEvents: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  return { ...defaults, ...overrides };
+}
+
+test('DashboardStore strictly single-flights app_snapshot and coalesces concurrent refresh notices', async () => {
+  const firstRequestStarted = deferred<void>();
+  const secondRequestStarted = deferred<void>();
+  const firstRequest = deferred<AppSnapshot>();
+  const secondRequest = deferred<AppSnapshot>();
+  const events = new Set<(event: LiveStreamEvent) => void>();
+  let fetchCount = 0;
+  let activeFetches = 0;
+  let maxInFlight = 0;
+  const transport = fakeTransport({
+    subscribeLiveEvents: (listener) => {
+      events.add(listener);
+      return () => events.delete(listener);
+    },
+    fetchSnapshot: async () => {
+      fetchCount += 1;
+      activeFetches += 1;
+      maxInFlight = Math.max(maxInFlight, activeFetches);
+      if (fetchCount === 1) firstRequestStarted.resolve();
+      if (fetchCount === 2) secondRequestStarted.resolve();
+      try {
+        return await (fetchCount === 1 ? firstRequest.promise : secondRequest.promise);
+      } finally {
+        activeFetches -= 1;
+      }
+    },
+  });
+  const store = new DashboardStore(transport, {
+    setTimeout: () => 0 as unknown as ReturnType<typeof globalThis.setTimeout>,
+    clearTimeout: () => undefined,
+  });
+
+  const starting = store.start();
+  await firstRequestStarted.promise;
+  assert.equal(fetchCount, 1);
+  assert.equal(store.getInFlightSnapshotCount(), 1);
+
+  const refreshNotices = Array.from({ length: 8 }, () => store.refreshSnapshotNow());
+  for (let version = 2; version <= 8; version += 1) {
+    for (const listener of events) {
+      listener({ type: 'state_change', snapshot_version: version, reason: 'test notice' });
+    }
+  }
+  assert.equal(store.getInFlightSnapshotCount(), 1);
+  assert.ok(store.getInFlightSnapshotCount() <= 1);
+
+  firstRequest.resolve(snapshot(1));
+  await secondRequestStarted.promise;
+  await Promise.all(refreshNotices);
+  assert.equal(fetchCount, 2, 'all pending refresh and SSE notifications merge into one follow-up');
+  assert.equal(store.getInFlightSnapshotCount(), 1);
+  assert.ok(store.getInFlightSnapshotCount() <= 1);
+
+  secondRequest.resolve(snapshot(2));
+  await starting;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(fetchCount, 2);
+  assert.equal(store.getInFlightSnapshotCount(), 0);
+  assert.equal(maxInFlight, 1);
+  assert.ok(store.getInFlightSnapshotCount() <= 1);
+  store.stop();
+});
+
+const logEntry = (seq: number, label = `seq-${seq}`): JobLogEntry => ({ seq, text: label } as unknown as JobLogEntry);
+
+function logsResponse(entries: readonly JobLogEntry[], nextCursor: number, hasMore = true): AppJobLogsResponse {
+  return {
+    entries,
+    next_cursor: nextCursor,
+    has_more: hasMore,
+    modified_files: [],
+    attempts: [],
+  } as unknown as AppJobLogsResponse;
+}
+
+test('job log cursor pages merge by ascending seq, deduplicate and stay capped at 512 entries', async () => {
+  const cursorRequests: AppJobLogsRequest[] = [];
+  const initialDuplicate = logEntry(4, 'original-seq-4');
+  const transport = fakeTransport({
+    fetchJobLogs: async (request) => {
+      cursorRequests.push(request);
+      if (cursorRequests.length === 1) return logsResponse([initialDuplicate, logEntry(5), logEntry(6)], 10);
+      if (cursorRequests.length === 2) return logsResponse([logEntry(2), logEntry(3), logEntry(4, 'duplicate-seq-4'), logEntry(5)], 20);
+      return logsResponse(Array.from({ length: 601 }, (_, seq) => logEntry(seq)), 30, false);
+    },
+  });
+  const store = new DashboardStore(transport, {
+    setTimeout: () => 0 as unknown as ReturnType<typeof globalThis.setTimeout>,
+    clearTimeout: () => undefined,
+  });
+
+  await store.selectJob('job-logs');
+  await store.loadMoreJobLogs();
+  const merged = store.getState().inspector.entries;
+  assert.deepEqual(merged.map((entry) => entry.seq), [2, 3, 4, 5, 6]);
+  assert.strictEqual(merged[2], initialDuplicate, 'the first copy of a seq remains authoritative');
+
+  await store.loadMoreJobLogs();
+  const capped = store.getState().inspector.entries;
+  assert.equal(capped.length, UI_MAX_LOG_ENTRIES);
+  assert.equal(capped.length, 512);
+  assert.deepEqual(capped.map((entry) => entry.seq), Array.from({ length: 512 }, (_, index) => index + 89));
+  assert.ok(capped.length <= UI_MAX_LOG_ENTRIES);
+  assert.deepEqual(cursorRequests.map(({ cursor }) => cursor), [undefined, 10, 20]);
+  store.stop();
+});
+
+function config(version: number, maxConcurrent: number): UiSafeConfig {
+  return {
+    config_version: version,
+    language: 'zh-CN',
+    global_max_concurrent: maxConcurrent,
+    max_nesting_depth: 3,
+    strict_hard_sandbox: false,
+    ledger_retention_days: 30,
+    daemon: {},
+    codex: {},
+    auto_resume: {},
+    channels: {},
+    allowlist: [],
+  } as unknown as UiSafeConfig;
+}
+
+test('409 CONFIG_VERSION_CONFLICT preserves the draft until explicit conflict reload', async () => {
+  const original = config(1, 2);
+  const latest = config(2, 4);
+  const transport = fakeTransport({
+    fetchConfig: async () => ({ config: original, engines: [] } as unknown as AppConfigView),
+    saveConfig: async () => {
+      throw new DashboardTransportError('CONFIG_VERSION_CONFLICT', 'configuration changed', 409, { serverConfig: latest });
+    },
+  });
+  const store = new DashboardStore(transport);
+
+  await store.loadConfig();
+  store.updateConfigDraft((draft) => ({ ...draft, global_max_concurrent: 9 }));
+  const unsavedDraft = store.getState().configDraft;
+  assert.equal(store.getState().configDirty, true);
+  assert.equal(unsavedDraft?.global_max_concurrent, 9);
+
+  assert.equal(await store.saveConfigDraft(), false);
+  assert.equal(store.getState().configConflict?.serverConfig, latest);
+  assert.strictEqual(store.getState().configDraft, unsavedDraft);
+  assert.equal(store.getState().configDraft?.global_max_concurrent, 9);
+  assert.equal(store.getState().configDirty, true);
+
+  await store.resolveConfigConflictReload();
+  assert.strictEqual(store.getState().configDraft, latest);
+  assert.equal(store.getState().configDraft?.config_version, 2);
+  assert.equal(store.getState().configDraft?.global_max_concurrent, 4);
+  assert.equal(store.getState().configDirty, false);
+  assert.equal(store.getState().configConflict, null);
+  store.stop();
+});
