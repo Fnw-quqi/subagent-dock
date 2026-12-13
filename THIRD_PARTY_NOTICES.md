@@ -8,7 +8,7 @@
 
 - **Repository**: https://github.com/Enderfga/claw-orchestrator
 - **License**: MIT License
-- **Usage**: Planned upstream npm dependency used in isolated engine integration for multi-CLI session execution (such as Codex and other supported coding CLIs).
+- **Usage**: Upstream MIT project whose session/sandbox research informed Engine A guardrails and is planned for isolated `v0.2` multi-CLI / optional `codex app-server` integration (`v0.1` ships lean, zero-upstream-dependency `codex exec` + DSH `headless` drivers).
 
 ```text
 MIT License
