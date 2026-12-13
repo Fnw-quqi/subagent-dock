@@ -1,0 +1,47 @@
+{
+  "name": "subagent-dock",
+  "version": "0.0.1",
+  "description": "A resilient multi-engine subagent orchestrator for Antigravity, Codex, and DeepSeek Harness — 6 orthogonal MCP tools, server-side channel resilience, and a unified sidebar/web dashboard.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Fnw-quqi",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Fnw-quqi/subagent-dock.git"
+  },
+  "homepage": "https://github.com/Fnw-quqi/subagent-dock#readme",
+  "bugs": {
+    "url": "https://github.com/Fnw-quqi/subagent-dock/issues"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "bin": {
+    "sadock": "./dist/cli.js"
+  },
+  "files": [
+    "dist/",
+    "skills/",
+    "README.md",
+    "README.en.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "keywords": [
+    "mcp",
+    "mcp-apps",
+    "subagent",
+    "orchestrator",
+    "antigravity",
+    "codex",
+    "deepseek-harness",
+    "dsh",
+    "multi-agent",
+    "dashboard"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test"
+  }
+}
