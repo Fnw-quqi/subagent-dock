@@ -144,6 +144,16 @@ export const TokenUsageSummarySchema = z.object({
   total_tokens: NonNegativeIntSchema.optional(),
 }).strict();
 
+export const CompletionManifestSpecSchema = z.object({
+  path: AbsolutePathSchema,
+  expected_files: z.array(NonEmptyStringSchema).optional(),
+}).strict();
+
+export const FallbackPolicySchema = z.object({
+  enabled: z.boolean(),
+  allowed_models: z.array(NonEmptyStringSchema).optional(),
+}).strict();
+
 const jobFields = {
   ...executionFields,
   job_id: NonEmptyStringSchema,
@@ -185,6 +195,12 @@ export const JobRecordSchema = z.object({
   write_paths: z.array(AbsolutePathSchema),
   attempts: z.array(JobAttemptRecordSchema),
   usage: TokenUsageSummarySchema.optional(),
+  reasoning_effort: NonEmptyStringSchema.optional(),
+  timeout_sec: PositiveIntSchema.optional(),
+  auto_resume: z.boolean().optional(),
+  completion_manifest: CompletionManifestSpecSchema.optional(),
+  fallback_policy: FallbackPolicySchema.optional(),
+  fallback_from_model: NonEmptyStringSchema.optional(),
   metadata: z.record(z.unknown()).optional(),
 }).strict();
 

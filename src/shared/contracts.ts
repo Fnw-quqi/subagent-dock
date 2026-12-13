@@ -1,3 +1,5 @@
+import type { HostKind } from './constants.js';
+import type { SadockErrorCode } from './errors.js';
 import type { TransitionTrigger } from './state-machine.js';
 import type {
   AppConfigView,
@@ -11,7 +13,12 @@ import type {
   AppSaveConfigResponse,
   AppSnapshot,
   AppSnapshotRequest,
+  AttemptLogPaths,
   BatchRecord,
+  BreakerState,
+  BridgeTrustContext,
+  ChannelRule,
+  CompletionManifestSpec,
   DaemonInfo,
   DashboardRequest,
   DashboardResponse,
@@ -22,14 +29,21 @@ import type {
   EngineKind,
   EngineProbeInfo,
   InternalDispatchRequest,
+  InternalDispatchTaskInput,
+  InternalEngineKind,
   InternalWaitRequest,
   JobLogEntry,
   JobRecord,
   JobStatus,
   ListModelsRequest,
   ListModelsResponse,
+  PermissionMode,
   ProcessFingerprint,
+  ReadonlyTier,
   SadockConfig,
+  SideEffectEvidence,
+  SlotSummary,
+  TokenUsageSummary,
   UiSafeConfigPatch,
   ValidateRequest,
   ValidateResponse,
@@ -164,3 +178,165 @@ export interface RunningDaemonHandle {
 }
 
 export type SafePatchShape = UiSafeConfigPatch;
+
+export interface TimerHandle {
+  cancel(): void;
+}
+
+export interface IClock {
+  nowMs(): number;
+  nowIso(): string;
+  setTimer(delayMs: number, callback: () => void): TimerHandle;
+}
+
+export type ProcessLivenessProbe = (fingerprint: ProcessFingerprint) => Promise<boolean>;
+
+export type RequestFingerprintFn = (task: InternalDispatchTaskInput) => string;
+
+export interface EngineAttemptContext {
+  readonly jobId: string;
+  readonly batchId: string;
+  readonly attempt: number;
+  readonly engine: InternalEngineKind;
+  readonly model: string;
+  readonly provider?: string | undefined;
+  readonly channel: string;
+  readonly prompt: string;
+  readonly cwd: string;
+  readonly permissionMode: PermissionMode;
+  readonly readonlyTier: ReadonlyTier;
+  readonly sessionId?: string | undefined;
+  readonly reasoningEffort?: string | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly streamIdleTimeoutMs?: number | undefined;
+  readonly writePaths: readonly string[];
+  readonly logPaths: AttemptLogPaths;
+  readonly env: Readonly<Record<string, string>>;
+  readonly engineBinOverride?: string | undefined;
+  readonly strictHardSandbox: boolean;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+  readonly onLog?: ((entry: Omit<JobLogEntry, 'seq'>) => void) | undefined;
+}
+
+export interface EngineAttemptOutcome {
+  readonly ok: boolean;
+  readonly error_code?: SadockErrorCode | undefined;
+  readonly error_message?: string | undefined;
+  readonly engine_code?: string | undefined;
+  readonly overload_exhausted_reason?: string | undefined;
+  readonly session_id?: string | undefined;
+  readonly final_answer?: string | undefined;
+  readonly modified_files: readonly string[];
+  readonly usage?: TokenUsageSummary | undefined;
+  readonly progress_made: boolean;
+  readonly side_effect_evidence: SideEffectEvidence;
+}
+
+export interface RunningAttemptHandle {
+  readonly fingerprint: ProcessFingerprint;
+  readonly logPaths: AttemptLogPaths;
+  readonly result: Promise<EngineAttemptOutcome>;
+  stop(reason?: string): Promise<void>;
+}
+
+export interface DiscoveredModelDescriptor {
+  readonly engine: EngineKind;
+  readonly provider?: string | undefined;
+  readonly model: string;
+  readonly display_name: string;
+  readonly channel: string;
+  readonly max_effort: string;
+  readonly readonly_tier: ReadonlyTier;
+  readonly quota?: string | undefined;
+}
+
+export interface EngineModelCatalog {
+  readonly models: readonly DiscoveredModelDescriptor[];
+  readonly non_allowlisted_summary: readonly string[];
+}
+
+export interface IEngineDriver {
+  readonly engine: InternalEngineKind;
+  probe(options?: { forceRefresh?: boolean; binOverride?: string | undefined }): Promise<EngineProbeInfo>;
+  listModels(options?: { forceRefresh?: boolean; binOverride?: string | undefined }): Promise<EngineModelCatalog>;
+  spawnAttempt(ctx: EngineAttemptContext): Promise<RunningAttemptHandle>;
+}
+
+export interface SlotAcquisition {
+  readonly jobId: string;
+  readonly channel: string;
+}
+
+export interface ISlotScheduler {
+  configure(globalMaxConcurrent: number, channels: Readonly<Record<string, ChannelRule>>): void;
+  resolveChannelCap(channel: string): number;
+  enqueue(jobId: string, channel: string): void;
+  removeQueued(jobId: string): boolean;
+  drainEligible(canAcquire?: (jobId: string, channel: string) => boolean): SlotAcquisition[];
+  adoptActive(jobId: string, channel: string): void;
+  releaseActive(jobId: string): boolean;
+  isActive(jobId: string): boolean;
+  isQueued(jobId: string): boolean;
+  getSlotSummary(): SlotSummary;
+  getChannelCounts(channel: string): { active: number; queued: number; max_concurrent: number };
+  listKnownChannels(): string[];
+}
+
+export interface ChannelBreakerSnapshot {
+  readonly channel: string;
+  readonly state: BreakerState;
+  readonly recent_hard_errors: number;
+  readonly cooldown_until_ms?: number | undefined;
+  readonly active_probe_job_id?: string | undefined;
+}
+
+export interface BreakerTripResult {
+  readonly state: BreakerState;
+  readonly newly_opened: boolean;
+}
+
+export interface IChannelCircuitBreaker {
+  configure(channels: Readonly<Record<string, ChannelRule>>): void;
+  getState(channel: string): BreakerState;
+  getSnapshot(channel: string): ChannelBreakerSnapshot;
+  listChannels(): string[];
+  canAdmitNewDispatch(channel: string): boolean;
+  tryAcquireExecution(channel: string, jobId: string): boolean;
+  recordBreakerFailure(channel: string, jobId: string, code: SadockErrorCode): BreakerTripResult;
+  recordSuccess(channel: string, jobId: string): BreakerState;
+  releaseProbeOnNonBreakerExit(channel: string, jobId: string): BreakerState;
+  reset(channel: string): void;
+}
+
+export interface ResolvedRecursionContext {
+  readonly host: HostKind;
+  readonly effective_depth: number;
+  readonly parent_job_id?: string | undefined;
+}
+
+export interface IAntiRecursionGuard {
+  assertDispatchAllowed(
+    trust: BridgeTrustContext | undefined,
+    maxNestingDepth: number,
+    lookupOwnedJobDepth: (jobId: string) => number | undefined,
+  ): ResolvedRecursionContext;
+  issueChildEnv(jobId: string, jobNestingDepth: number): {
+    capabilityToken: string;
+    env: Record<string, string>;
+  };
+  revokeJobTokens(jobId: string): void;
+}
+
+export interface ManifestVerificationResult {
+  readonly verified: boolean;
+  readonly reason?: string | undefined;
+  readonly verified_files: string[];
+}
+
+export interface IManifestVerifier {
+  watchForCompletion(
+    spec: CompletionManifestSpec,
+    onCompletedDetected: () => void,
+  ): TimerHandle;
+  verifyPostExit(spec: CompletionManifestSpec, cwd: string): Promise<ManifestVerificationResult>;
+}

@@ -52,6 +52,7 @@ import {
   RetryClassSchema,
   SadockConfigSchema,
   SideEffectEvidenceSchema,
+  SlotSummarySchema,
   TokenUsageSummarySchema,
   UiLanguageSchema,
   UiSafeConfigPatchSchema,
@@ -116,6 +117,7 @@ export type JobRecord = Infer<typeof JobRecordSchema>;
 export type BatchRecord = Infer<typeof BatchRecordSchema>;
 export type DaemonInfo = Infer<typeof DaemonInfoSchema>;
 export type EngineProbeInfo = Infer<typeof EngineProbeInfoSchema>;
+export type SlotSummary = Infer<typeof SlotSummarySchema>;
 export type ChannelHealthView = Infer<typeof ChannelHealthViewSchema>;
 export type AppSnapshotRequest = Infer<typeof AppSnapshotInputSchema>;
 export type AppSnapshot = Infer<typeof AppSnapshotOutputSchema>;

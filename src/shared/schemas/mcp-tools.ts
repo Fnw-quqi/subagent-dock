@@ -4,9 +4,11 @@ import {
   AbsolutePathSchema,
   arePathsOverlapping,
   BreakerStateSchema,
+  CompletionManifestSpecSchema,
   DashboardUrlSchema,
   EngineKindSchema,
   EngineProbeInfoSchema,
+  FallbackPolicySchema,
   findOverlappingWritePaths,
   HostKindSchema,
   InternalEngineKindSchema,
@@ -21,11 +23,6 @@ import {
   ReadonlyTierSchema,
   SlotSummarySchema,
 } from './common.js';
-
-export const CompletionManifestSpecSchema = z.object({
-  path: AbsolutePathSchema,
-  expected_files: z.array(NonEmptyStringSchema).optional(),
-}).strict();
 
 export const PublicDispatchTaskInputSchema = z.object({
   name: NonEmptyStringSchema,
@@ -130,11 +127,6 @@ export const ValidateOutputSchema = z.object({
   verdicts: z.array(ValidateTaskVerdictSchema),
   batch_errors: z.array(z.string()),
   warnings: z.array(z.string()),
-}).strict();
-
-export const FallbackPolicySchema = z.object({
-  enabled: z.boolean(),
-  allowed_models: z.array(NonEmptyStringSchema).optional(),
 }).strict();
 
 export const DispatchInputSchema = z.object({
@@ -262,5 +254,5 @@ export const InternalWaitRequestSchema = z.object({
 }).strict();
 
 // Keep these imports exercised as exported helpers for consumers building specialized validators.
-export { arePathsOverlapping };
+export { arePathsOverlapping, CompletionManifestSpecSchema, FallbackPolicySchema };
 export const MCP_SCHEMA_VERSION = VERSION;
