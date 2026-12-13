@@ -15,13 +15,26 @@ import { YamlConfigStore, ensureHomeDirs, resolveHomePaths } from '../storage/in
 import { createDefaultEngineDrivers } from '../engines/index.js';
 import type { CliDaemonBindings } from '../daemon/contracts.js';
 import { runSadockMcpStdio } from '../mcp/index.js';
+import {
+  SETUP_TARGET_HOSTS,
+  runSadockSetup,
+  runSadockUninstall,
+  type SetupTargetHost,
+} from '../setup/index.js';
 
 export interface CliIo {
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;
 }
 
-export const IMPLEMENTED_ASYNC_SUBCOMMANDS = ['mcp', 'ui', 'config', '__daemon'] as const;
+export const IMPLEMENTED_ASYNC_SUBCOMMANDS = [
+  'mcp',
+  'ui',
+  'setup',
+  'uninstall',
+  'config',
+  '__daemon',
+] as const;
 export type ImplementedAsyncSubcommand = (typeof IMPLEMENTED_ASYNC_SUBCOMMANDS)[number];
 
 const IMPLEMENTED_SET: ReadonlySet<string> = new Set<string>(IMPLEMENTED_ASYNC_SUBCOMMANDS);
@@ -304,6 +317,190 @@ async function runUiCommand(
   return 0;
 }
 
+const SETUP_TARGET_HOST_SET: ReadonlySet<string> = new Set<string>(SETUP_TARGET_HOSTS);
+
+function parseSetupHostsValues(
+  rawValues: readonly string[],
+): { hosts: SetupTargetHost[]; error?: undefined } | { hosts?: undefined; error: string } {
+  if (rawValues.length === 0) {
+    return { hosts: [...SETUP_TARGET_HOSTS] };
+  }
+
+  const seen = new Set<SetupTargetHost>();
+  const resolved: SetupTargetHost[] = [];
+
+  for (const raw of rawValues) {
+    const segments = raw.split(',').map((item) => item.trim());
+    for (const segment of segments) {
+      if (segment.length === 0) {
+        return {
+          error: `非法宿主参数 "${raw}"，仅支持 all | agy | codex | dsh（支持逗号分隔） / Invalid --host "${raw}"; expected all, agy, codex, or dsh (comma-separated allowed).`,
+        };
+      }
+      if (segment === 'all') {
+        for (const host of SETUP_TARGET_HOSTS) {
+          if (!seen.has(host)) {
+            seen.add(host);
+            resolved.push(host);
+          }
+        }
+        continue;
+      }
+      if (SETUP_TARGET_HOST_SET.has(segment)) {
+        const typedHost = segment as SetupTargetHost;
+        if (!seen.has(typedHost)) {
+          seen.add(typedHost);
+          resolved.push(typedHost);
+        }
+        continue;
+      }
+      return {
+        error: `非法宿主 "${segment}"，仅支持 all | ${SETUP_TARGET_HOSTS.join(' | ')} / Invalid --host "${segment}"; expected one of: all, ${SETUP_TARGET_HOSTS.join(', ')}.`,
+      };
+    }
+  }
+
+  return { hosts: resolved };
+}
+
+async function runSetupCommand(
+  args: readonly string[],
+  stdout: (line: string) => void,
+  stderr: (line: string) => void,
+  env: NodeJS.ProcessEnv,
+): Promise<number> {
+  const usage = `Usage / 用法: ${CLI_NAME} setup [--host=all|agy|codex|dsh] [--dry-run] [--sync] [--home=<dir>]`;
+  const rawHostValues: string[] = [];
+  let dryRun = false;
+  let sync = false;
+  let homeDir: string | undefined;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === '--help' || token === '-h') {
+      stdout(usage);
+      return 0;
+    }
+    if (token === '--dry-run') {
+      dryRun = true;
+      continue;
+    }
+    if (token === '--sync') {
+      sync = true;
+      continue;
+    }
+    if (token === '--host' || token.startsWith('--host=')) {
+      const extracted = extractOptionValue(args, i, '--host');
+      if (extracted.error) {
+        stderr(`${CLI_NAME} setup: ${extracted.error}`);
+        return 1;
+      }
+      if (extracted.value !== undefined) {
+        rawHostValues.push(extracted.value);
+      }
+      i = extracted.nextIndex;
+      continue;
+    }
+    if (token === '--home' || token.startsWith('--home=')) {
+      const extracted = extractOptionValue(args, i, '--home');
+      if (extracted.error) {
+        stderr(`${CLI_NAME} setup: ${extracted.error}`);
+        return 1;
+      }
+      homeDir = extracted.value;
+      i = extracted.nextIndex;
+      continue;
+    }
+    stderr(
+      `${CLI_NAME} setup: 未知参数 "${token}" / Unknown argument "${token}". ${usage}`,
+    );
+    return 1;
+  }
+
+  const parsedHosts = parseSetupHostsValues(rawHostValues);
+  if (parsedHosts.error !== undefined) {
+    stderr(`${CLI_NAME} setup: ${parsedHosts.error}`);
+    return 1;
+  }
+
+  const result = await runSadockSetup({
+    hosts: parsedHosts.hosts,
+    dryRun,
+    sync,
+    ...(homeDir !== undefined ? { paths: { sadockHomeDir: homeDir } } : {}),
+    env,
+  });
+
+  stdout(result.summaryLines.join('\n'));
+  return 0;
+}
+
+async function runUninstallCommand(
+  args: readonly string[],
+  stdout: (line: string) => void,
+  stderr: (line: string) => void,
+  env: NodeJS.ProcessEnv,
+): Promise<number> {
+  const usage = `Usage / 用法: ${CLI_NAME} uninstall [--host=all|agy|codex|dsh] [--dry-run] [--home=<dir>]`;
+  const rawHostValues: string[] = [];
+  let dryRun = false;
+  let homeDir: string | undefined;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === '--help' || token === '-h') {
+      stdout(usage);
+      return 0;
+    }
+    if (token === '--dry-run') {
+      dryRun = true;
+      continue;
+    }
+    if (token === '--host' || token.startsWith('--host=')) {
+      const extracted = extractOptionValue(args, i, '--host');
+      if (extracted.error) {
+        stderr(`${CLI_NAME} uninstall: ${extracted.error}`);
+        return 1;
+      }
+      if (extracted.value !== undefined) {
+        rawHostValues.push(extracted.value);
+      }
+      i = extracted.nextIndex;
+      continue;
+    }
+    if (token === '--home' || token.startsWith('--home=')) {
+      const extracted = extractOptionValue(args, i, '--home');
+      if (extracted.error) {
+        stderr(`${CLI_NAME} uninstall: ${extracted.error}`);
+        return 1;
+      }
+      homeDir = extracted.value;
+      i = extracted.nextIndex;
+      continue;
+    }
+    stderr(
+      `${CLI_NAME} uninstall: 未知参数 "${token}" / Unknown argument "${token}". ${usage}`,
+    );
+    return 1;
+  }
+
+  const parsedHosts = parseSetupHostsValues(rawHostValues);
+  if (parsedHosts.error !== undefined) {
+    stderr(`${CLI_NAME} uninstall: ${parsedHosts.error}`);
+    return 1;
+  }
+
+  const result = await runSadockUninstall({
+    hosts: parsedHosts.hosts,
+    dryRun,
+    ...(homeDir !== undefined ? { paths: { sadockHomeDir: homeDir } } : {}),
+    env,
+  });
+
+  stdout(result.summaryLines.join('\n'));
+  return 0;
+}
+
 async function runConfigCommand(
   args: readonly string[],
   stdout: (line: string) => void,
@@ -556,6 +753,10 @@ export async function executeAsyncCliSubcommand(
         return await runMcpCommand(rest, stdout, stderr, bindings, env);
       case 'ui':
         return await runUiCommand(rest, stdout, stderr, bindings, env);
+      case 'setup':
+        return await runSetupCommand(rest, stdout, stderr, env);
+      case 'uninstall':
+        return await runUninstallCommand(rest, stdout, stderr, env);
       case 'config':
         return await runConfigCommand(rest, stdout, stderr, env);
       case '__daemon':

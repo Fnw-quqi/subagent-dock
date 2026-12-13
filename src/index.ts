@@ -39,6 +39,7 @@ export * from './core/index.js';
 export * from './engines/index.js';
 export * from './daemon/index.js';
 export * from './mcp/index.js';
+export * from './setup/index.js';
 
 export interface CreateSadockOrchestratorOptions {
   homeDir?: string;

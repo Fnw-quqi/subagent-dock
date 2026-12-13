@@ -25,14 +25,6 @@ import { CLI_NAME, PACKAGE_NAME, VERSION } from './shared/constants.js';
 
 export { VERSION, type CliIo };
 
-const PLANNED_SUBCOMMANDS: ReadonlySet<string> = new Set([
-  'mcp',
-  'ui',
-  'setup',
-  'uninstall',
-  'config',
-]);
-
 function pathsEqual(left: string, right: string): boolean {
   return process.platform === 'win32'
     ? left.toLowerCase() === right.toLowerCase()
@@ -70,12 +62,11 @@ export function isDirectExecution(
 function buildUsageBanner(): string {
   return [
     `${PACKAGE_NAME} (${CLI_NAME} v${VERSION}) — multi-engine subagent orchestrator / 多引擎子代理编排器`,
-    `Status: v${VERSION} foundation scaffold (v0.1 subcommands in phased rollout).`,
     '',
     `Usage / 用法: ${CLI_NAME} <command> [options]`,
     '',
-    'Planned v0.1 subcommands / 规划中的 v0.1 子命令:',
-    '  mcp        Run stdio MCP bridge (--host=agy|codex|dsh) / 启动 stdio MCP 桥接',
+    'Subcommands / 子命令:',
+    '  mcp        Run stdio MCP bridge (--host=agy|codex|dsh|legacy) / 启动 stdio MCP 桥接',
     '  ui         Open local Web dashboard / 打开本机 Web 看板',
     '  setup      Configure AGY/Codex/DSH hosts safely / 三端安全接入配置',
     '  uninstall  Remove host integrations / 移除宿主接入配置',
@@ -109,13 +100,6 @@ export function runCli(
   if (isImplementedAsyncSubcommand(first)) {
     stderr(
       `${CLI_NAME}: subcommand "${first}" requires async execution via runCliAsync(). Run "${CLI_NAME} --help" for usage.`,
-    );
-    return 1;
-  }
-
-  if (PLANNED_SUBCOMMANDS.has(first)) {
-    stderr(
-      `${CLI_NAME}: subcommand "${first}" is planned for v0.1 and not yet implemented in v${VERSION}. Run "${CLI_NAME} --help" for usage.`,
     );
     return 1;
   }

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { Document, isMap, isScalar, isSeq, parseDocument, YAMLSeq, type YAMLMap } from 'yaml';
 import type { EngineAttemptContext, EngineAttemptOutcome, EngineModelCatalog, IEngineDriver, RunningAttemptHandle } from '../shared/contracts.js';
 import { createSadockError, type SadockErrorCode } from '../shared/errors.js';
 import type { EngineProbeInfo, SideEffectEvidence } from '../shared/index.js';
@@ -37,6 +38,8 @@ export function buildDshHeadlessArgs(
 
 export class DshHeadlessDriver implements IEngineDriver {
   public readonly engine = 'dsh' as const;
+  private dumpConfigYaml: string | undefined;
+  private dumpConfigPromise: Promise<string | undefined> | undefined;
 
   public constructor(
     private readonly binaryDiscovery: IBinaryDiscovery,
@@ -62,14 +65,16 @@ export class DshHeadlessDriver implements IEngineDriver {
       command: binary, args: ['--profile', 'headless', '--dump-config'], cwd: process.cwd(), timeoutMs: 30_000, maxBytes: 1_048_576,
     });
     if (dump.exitCode !== 0) throw createSadockError('ENGINE_UNAVAILABLE', `dsh --dump-config exited with code ${dump.exitCode}: ${dump.stderrTail.trim()}`);
-    return parseDshDumpConfig(dump.stdout.trim().length > 0 ? dump.stdout : dump.stderr);
+    const yamlText = dump.stdout.trim().length > 0 ? dump.stdout : dump.stderr;
+    this.dumpConfigYaml = yamlText;
+    return parseDshDumpConfig(yamlText);
   }
 
   public async spawnAttempt(ctx: EngineAttemptContext): Promise<RunningAttemptHandle> {
     const binary = binaryPathOf(await this.binaryDiscovery.discover('dsh', { binOverride: ctx.engineBinOverride })) ?? ctx.engineBinOverride;
     if (binary === undefined) throw createSadockError('ENGINE_UNAVAILABLE', 'dsh binary path was not discovered');
     const state = createDshStreamState();
-    const patchPath = await writeIdlePatch(ctx.streamIdleTimeoutMs, ctx.provider);
+    const patchPath = await this.writeAttemptIdlePatch(binary, ctx.streamIdleTimeoutMs, ctx.provider);
     const onLine = (stream: 'stdout' | 'stderr', line: string): void => {
       parseDshJsonLine(state, line);
       if (!ctx.onLog) return;
@@ -126,6 +131,44 @@ export class DshHeadlessDriver implements IEngineDriver {
       await removeFile(patchPath);
     }
   }
+
+  private async writeAttemptIdlePatch(
+    binary: string,
+    streamIdleTimeoutMs: number | undefined,
+    provider: string | undefined,
+  ): Promise<string | undefined> {
+    if (streamIdleTimeoutMs === undefined || !Number.isFinite(streamIdleTimeoutMs) || streamIdleTimeoutMs <= 0) return undefined;
+    if (this.dumpConfigYaml === undefined) {
+      if (this.dumpConfigPromise === undefined) {
+        this.dumpConfigPromise = this.readDumpConfigQuickly(binary).finally(() => { this.dumpConfigPromise = undefined; });
+      }
+      const latestDump = await this.dumpConfigPromise;
+      if (this.dumpConfigYaml === undefined) this.dumpConfigYaml = latestDump;
+    }
+    if (this.dumpConfigYaml !== undefined) {
+      try {
+        const full = await writeFullIdlePatch(this.dumpConfigYaml, streamIdleTimeoutMs, provider);
+        if (full.found) return full.patchPath;
+      } catch {
+        // Invalid or unsupported dump shapes retain the historical minimal patch behavior.
+      }
+    }
+    // Older DSH builds and fixture scripts may not expose a Cordis plugin sequence.
+    return writeIdlePatch(streamIdleTimeoutMs, provider);
+  }
+
+  private async readDumpConfigQuickly(binary: string): Promise<string | undefined> {
+    try {
+      const dump = await this.processRunner.runBuffered({
+        command: binary, args: ['--profile', 'headless', '--dump-config'], cwd: process.cwd(),
+        timeoutMs: 5_000, maxBytes: 1_048_576,
+      });
+      if (dump.exitCode !== 0) return undefined;
+      return dump.stdout.trim().length > 0 ? dump.stdout : dump.stderr;
+    } catch {
+      return undefined;
+    }
+  }
 }
 
 /** Stream-derived evidence, used when no verified archive backs the attempt; `positive` means the stream terminated normally. */
@@ -169,6 +212,76 @@ async function writeIdlePatch(streamIdleTimeoutMs: number | undefined, provider:
   ].join('\n');
   await writeFile(patchPath, patch, { flag: 'wx', mode: 0o600 });
   return patchPath;
+}
+
+function yamlTags() {
+  return [{ tag: 'tag:yaml.org,2002:js', resolve: (source: string) => source }];
+}
+
+async function writeFullIdlePatch(
+  yamlText: string,
+  streamIdleTimeoutMs: number,
+  provider: string | undefined,
+): Promise<{ found: boolean; patchPath?: string | undefined }> {
+  const doc = parseDocument(yamlText, { version: '1.2', keepSourceTokens: true, customTags: yamlTags() });
+  if (doc.errors.length !== 0 || !isSeq(doc.contents)) return { found: false };
+  let targetPlugin: YAMLMap | undefined;
+  for (const item of doc.contents.items) {
+    if (!isMap(item)) continue;
+    const id = item.get('id', true);
+    if (!isScalar(id) || (id.value as unknown) !== 'llm-pi-ai') continue;
+    const config = item.get('config', true);
+    if (isMap(config)) { targetPlugin = item; break; }
+  }
+  if (targetPlugin === undefined) return { found: false };
+
+  const originalConfig = targetPlugin.get('config', true);
+  if (!isMap(originalConfig)) return { found: false };
+  const sourceConfig = originalConfig.clone();
+  if (!isMap(sourceConfig)) return { found: false };
+  let current: unknown;
+  if (provider === undefined) {
+    current = sourceConfig.get('streamIdleTimeoutMs');
+    if (current === streamIdleTimeoutMs) return { found: true };
+    sourceConfig.set('streamIdleTimeoutMs', streamIdleTimeoutMs);
+  } else {
+    const providersNode = sourceConfig.get('providers', true);
+    if (providersNode !== undefined && !isMap(providersNode)) return { found: false };
+    let providersMap: YAMLMap;
+    if (providersNode === undefined) {
+      const created = doc.createNode({ [provider]: { streamIdleTimeoutMs } });
+      if (!isMap(created)) return { found: false };
+      providersMap = created;
+      sourceConfig.set('providers', providersMap);
+    } else {
+      providersMap = providersNode;
+      const providerConfig = providersMap.get(provider, true);
+      if (providerConfig !== undefined && !isMap(providerConfig)) return { found: false };
+      let providerMap: YAMLMap;
+      if (providerConfig === undefined) {
+        const created = doc.createNode({ streamIdleTimeoutMs });
+        if (!isMap(created)) return { found: false };
+        providerMap = created;
+        providersMap.set(provider, providerMap);
+      } else {
+        providerMap = providerConfig;
+      }
+      current = providerMap.get('streamIdleTimeoutMs');
+      if (current === streamIdleTimeoutMs) return { found: true };
+      providerMap.set('streamIdleTimeoutMs', streamIdleTimeoutMs);
+    }
+  }
+
+  const pluginCopy = targetPlugin.clone();
+  if (!isMap(pluginCopy)) return { found: false };
+  pluginCopy.set('config', sourceConfig);
+  const patchSequence = new YAMLSeq(doc.schema);
+  patchSequence.add(pluginCopy);
+  doc.contents = patchSequence as NonNullable<typeof doc.contents>;
+  const patchText = doc.toString({ lineWidth: 0 });
+  const patchPath = join(tmpdir(), `sadock-dsh-patch-${randomUUID()}.yaml`);
+  await writeFile(patchPath, patchText, { flag: 'wx', mode: 0o600 });
+  return { found: true, patchPath };
 }
 
 async function removeFile(path: string | undefined): Promise<void> {

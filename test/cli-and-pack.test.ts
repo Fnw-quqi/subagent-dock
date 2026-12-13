@@ -4,7 +4,7 @@
  * they are not relaxed to match a faulty implementation.
  */
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdtempSync,
@@ -22,7 +22,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDirectExecution, runCli, VERSION } from '../src/cli.js';
 
 const CLAW = '@enderfga/claw-orchestrator';
-const PLANNED = ['mcp', 'ui', 'setup', 'uninstall', 'config'] as const;
+const SUBCOMMANDS = ['mcp', 'ui', 'setup', 'uninstall', 'config'] as const;
 const TOOLS = [
   'sadock_list_models',
   'sadock_validate',
@@ -33,6 +33,7 @@ const TOOLS = [
 ] as const;
 const PACK_REQUIRED = [
   'dist/cli.js',
+  'dist/ui/dashboard.html',
   'skills/subagent-dock/SKILL.md',
   'README.md',
   'README.en.md',
@@ -124,18 +125,6 @@ function capture(argv: readonly string[]): { code: number; out: string; err: str
     },
   });
   return { code, out: out.join('\n'), err: err.join('\n') };
-}
-
-function plannedNames(help: string): string[] {
-  const names: string[] = [];
-  for (const line of help.split('\n')) {
-    const matched = /^  ([a-z][\w-]*)\b/.exec(line);
-    const name = matched?.[1];
-    if (name !== undefined) {
-      names.push(name);
-    }
-  }
-  return names;
 }
 
 function packPaths(stdout: string): string[] {
@@ -237,7 +226,7 @@ describe('isDirectExecution adversarial paths', () => {
 });
 
 describe('runCli behavior and exit codes', () => {
-  it('returns 0 and bilingual help with exactly five planned subcommands', () => {
+  it('returns 0 and bilingual help with exactly five public subcommands', () => {
     const empty = capture([]);
     const help = capture(['--help']);
     const short = capture(['-h']);
@@ -251,51 +240,57 @@ describe('runCli behavior and exit codes', () => {
     assert.equal(empty.out, short.out);
     assert.match(empty.out, /Usage \/ 用法: sadock <command>/);
     assert.match(empty.out, /多引擎子代理编排器/);
-    assert.match(empty.out, /Planned v0\.1 subcommands \/ 规划中的 v0\.1 子命令:/);
-    assert.match(empty.out, /sadock v0\.0\.1/);
-    assert.deepEqual(plannedNames(empty.out), [...PLANNED]);
-    for (const line of empty.out.split('\n')) {
-      if (/^  [a-z]/.test(line)) {
-        assert.match(line, /[A-Za-z]/);
-        assert.match(line, /[\u4e00-\u9fff]/);
-      }
-    }
+    assert.match(empty.out, /\(sadock v0\.1\.0\)/);
+    const section = /^Subcommands \/ 子命令:\n((?:  .+\n)+)/m.exec(empty.out)?.[1];
+    assert.ok(section, `Missing Subcommands / 子命令 banner:\n${empty.out}`);
+    const names = section.trimEnd().split('\n').map((line) => {
+      assert.match(line, /^  [\w-]+\s+[A-Za-z].* \/ .*[\u4e00-\u9fff]/);
+      return line.trim().split(/\s+/)[0];
+    });
+    assert.deepEqual(names, SUBCOMMANDS);
   });
 
-  it('returns 0 and prints sadock v0.0.1 for --version and -v', () => {
-    assert.equal(VERSION, '0.0.1');
+  it('returns 0 and prints sadock v0.1.0 for --version and -v', () => {
+    assert.equal(VERSION, '0.1.0');
     for (const flag of ['--version', '-v'] as const) {
       const result = capture([flag]);
       assert.equal(result.code, 0, flag);
       assert.equal(result.err, '', flag);
-      assert.equal(result.out, 'sadock v0.0.1', flag);
+      assert.equal(result.out, 'sadock v0.1.0', flag);
     }
   });
 
   it('directs async subcommands to runCliAsync on stderr with exit 1', () => {
-    for (const cmd of ['mcp', 'ui', 'config'] as const) {
-      const result = capture([cmd, ...(cmd === 'ui' ? ['--no-open'] : []), `--home=${spaceDir}`]);
-      assert.equal(result.code, 1, cmd);
-      assert.equal(result.out, '', cmd);
+    // runCli has no env parameter. Isolate even the synchronous rejection path
+    // for setup/uninstall without ever swapping the test runner's process.env.
+    const entry = new URL('../src/cli.js', import.meta.url).href;
+    const script = `import { runCli } from ${JSON.stringify(entry)};
+      const cmd = process.argv[1]; process.exitCode = runCli([cmd]);`;
+    const env = {
+      ...process.env,
+      HOME: spaceDir,
+      USERPROFILE: spaceDir,
+      AGY_CONFIG_DIR: join(spaceDir, 'agy'),
+      CODEX_HOME: join(spaceDir, 'codex'),
+      DSH_HOME: join(spaceDir, 'dsh'),
+      SADOCK_HOME: join(spaceDir, 'sadock'),
+    };
+    for (const cmd of SUBCOMMANDS) {
+      const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, cmd], {
+        env, encoding: 'utf8', timeout: 10_000,
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 1, cmd);
+      assert.equal(result.stdout, '', cmd);
       assert.equal(
-        result.err,
-        `sadock: subcommand "${cmd}" requires async execution via runCliAsync(). Run "sadock --help" for usage.`,
+        result.stderr,
+        `sadock: subcommand "${cmd}" requires async execution via runCliAsync(). Run "sadock --help" for usage.\n`,
         cmd,
       );
     }
   });
 
-  it('sends unimplemented subcommands and unknown flags to stderr with exit 1', () => {
-    for (const cmd of ['setup', 'uninstall'] as const) {
-      const result = capture([cmd]);
-      assert.equal(result.code, 1, cmd);
-      assert.equal(result.out, '', cmd);
-      assert.equal(
-        result.err,
-        `sadock: subcommand "${cmd}" is planned for v0.1 and not yet implemented in v${VERSION}. Run "sadock --help" for usage.`,
-        cmd,
-      );
-    }
+  it('sends unknown flags to stderr with exit 1', () => {
     const bogus = capture(['--bogus']);
     assert.equal(bogus.code, 1);
     assert.equal(bogus.out, '');
@@ -307,12 +302,10 @@ describe('runCli behavior and exit codes', () => {
 
   it('runs the compiled CLI --version subprocess', () => {
     const distCli = resolve(repoRoot, 'dist/cli.js');
-    const isolatedCli = resolve(dirname(fileURLToPath(import.meta.url)), '../src/cli.js');
-    const cliPath = existsSync(distCli) ? distCli : isolatedCli;
-    const output = execFileSync(process.execPath, [cliPath, '--version'], {
+    const output = execFileSync(process.execPath, [distCli, '--version'], {
       encoding: 'utf8',
     });
-    assert.equal(output, 'sadock v0.0.1\n');
+    assert.equal(output, 'sadock v0.1.0\n');
   });
 });
 
