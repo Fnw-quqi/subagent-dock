@@ -1,6 +1,7 @@
 # Dependencies & builds
 node_modules/
 dist/
+dist-test/
 build/
 coverage/
 .vitest/

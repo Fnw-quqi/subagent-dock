@@ -1,0 +1,99 @@
+import { z } from 'zod';
+import { MAX_BREAKER_COOLDOWN_MS } from '../constants.js';
+import { createSadockError } from '../errors.js';
+import {
+  AbsolutePathSchema,
+  EngineKindSchema,
+  NonEmptyStringSchema,
+  NonNegativeIntSchema,
+  PortSchema,
+  PositiveIntSchema,
+} from './common.js';
+
+export const UiLanguageSchema = z.enum(['zh-CN', 'en']);
+export const CodexTransportModeSchema = z.enum(['exec', 'app-server']);
+
+export const ChannelKeySchema = NonEmptyStringSchema.refine(
+  (k) => k !== '__proto__' && k !== 'constructor' && k !== 'prototype',
+  'Reserved property name is not allowed as channel key',
+);
+
+export const ChannelRuleSchema = z.object({
+  max_concurrent: PositiveIntSchema.optional(),
+  stream_idle_timeout_sec: PositiveIntSchema.optional(),
+  breaker_threshold: PositiveIntSchema.optional(),
+  breaker_window_sec: PositiveIntSchema.optional(),
+  breaker_cooldown_sec: PositiveIntSchema.max(MAX_BREAKER_COOLDOWN_MS / 1000).optional(),
+  fallback_models: z.array(NonEmptyStringSchema).optional(),
+}).strict();
+
+export const ModelAllowlistEntrySchema = z.object({
+  engine: EngineKindSchema,
+  provider: NonEmptyStringSchema.optional(),
+  model: NonEmptyStringSchema,
+  display_name: NonEmptyStringSchema.optional(),
+  channel: NonEmptyStringSchema.optional(),
+  enabled: z.boolean(),
+  max_effort: NonEmptyStringSchema.optional(),
+}).strict();
+
+export const EngineBinOverridesSchema = z.object({
+  dsh: AbsolutePathSchema.optional(),
+  codex: AbsolutePathSchema.optional(),
+}).strict();
+
+// Only the local config store adds executable overrides. Neither UI reads nor UI writes
+// inherit new CLI-only fields when the on-disk schema is extended.
+export const UiSafeConfigSchema = z.object({
+  config_version: NonNegativeIntSchema,
+  language: UiLanguageSchema,
+  global_max_concurrent: PositiveIntSchema,
+  max_nesting_depth: NonNegativeIntSchema,
+  strict_hard_sandbox: z.boolean(),
+  ledger_retention_days: PositiveIntSchema,
+  daemon: z.object({
+    preferred_port: PortSchema,
+    idle_shutdown_ms: PositiveIntSchema,
+  }).strict(),
+  codex: z.object({
+    default_mode: CodexTransportModeSchema,
+  }).strict(),
+  auto_resume: z.object({
+    enabled: z.boolean(),
+    max_track_a_rounds: NonNegativeIntSchema,
+    max_track_b_retries: NonNegativeIntSchema,
+  }).strict(),
+  channels: z.record(ChannelKeySchema, ChannelRuleSchema),
+  allowlist: z.array(ModelAllowlistEntrySchema),
+}).strict();
+
+export const SadockConfigSchema = UiSafeConfigSchema.extend({
+  engines_bin: EngineBinOverridesSchema,
+}).strict();
+
+// Nested settings may be patched independently; replacement allowlist entries stay complete.
+export const UiSafeConfigPatchSchema = UiSafeConfigSchema.omit({ config_version: true })
+  .partial()
+  .extend({
+    daemon: UiSafeConfigSchema.shape.daemon.partial().optional(),
+    codex: UiSafeConfigSchema.shape.codex.partial().optional(),
+    auto_resume: UiSafeConfigSchema.shape.auto_resume.partial().optional(),
+  })
+  .strict();
+
+export function parseUiSafeConfigPatch(rawPatch: unknown): z.infer<typeof UiSafeConfigPatchSchema> {
+  if (typeof rawPatch === 'object' && rawPatch !== null && 'engines_bin' in rawPatch) {
+    throw createSadockError(
+      'FORBIDDEN_UI_BINARY_EDIT',
+      'Engine binaries can only be configured via CLI or environment variables.',
+    );
+  }
+  // Reject the raw key before record parsing can discard it.
+  if (typeof rawPatch === 'object' && rawPatch !== null && 'channels' in rawPatch) {
+    const { channels } = rawPatch;
+    if (typeof channels === 'object' && channels !== null && Object.hasOwn(channels, '__proto__')) {
+      throw createSadockError('INVALID_ARGUMENT', 'Reserved property name is not allowed as channel key: __proto__');
+    }
+  }
+  return UiSafeConfigPatchSchema.parse(rawPatch);
+}
