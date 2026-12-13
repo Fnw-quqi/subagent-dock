@@ -78,7 +78,7 @@ symlinkSync('missing file.js', dangling);
 symlinkSync('loop-b', loopA);
 symlinkSync('loop-a', loopB);
 
-function findRepoRoot(start: string): string {
+function findRepoRoot(start: string): string | undefined {
   let dir = resolve(start);
   for (;;) {
     if (
@@ -89,13 +89,16 @@ function findRepoRoot(start: string): string {
     }
     const parent = dirname(dir);
     if (parent === dir) {
-      throw new Error(`repo root not found from ${start}`);
+      return undefined;
     }
     dir = parent;
   }
 }
 
-const repoRoot = findRepoRoot(dirname(fileURLToPath(import.meta.url)));
+// An isolated tsc --outDir may be outside the repository.
+const repoRoot = findRepoRoot(dirname(fileURLToPath(import.meta.url)))
+  ?? findRepoRoot(process.cwd())
+  ?? assert.fail('repo root not found from the test module or working directory');
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -269,8 +272,21 @@ describe('runCli behavior and exit codes', () => {
     }
   });
 
+  it('directs async subcommands to runCliAsync on stderr with exit 1', () => {
+    for (const cmd of ['mcp', 'ui', 'config'] as const) {
+      const result = capture([cmd, ...(cmd === 'ui' ? ['--no-open'] : []), `--home=${spaceDir}`]);
+      assert.equal(result.code, 1, cmd);
+      assert.equal(result.out, '', cmd);
+      assert.equal(
+        result.err,
+        `sadock: subcommand "${cmd}" requires async execution via runCliAsync(). Run "sadock --help" for usage.`,
+        cmd,
+      );
+    }
+  });
+
   it('sends unimplemented subcommands and unknown flags to stderr with exit 1', () => {
-    for (const cmd of PLANNED) {
+    for (const cmd of ['setup', 'uninstall'] as const) {
       const result = capture([cmd]);
       assert.equal(result.code, 1, cmd);
       assert.equal(result.out, '', cmd);
@@ -291,7 +307,8 @@ describe('runCli behavior and exit codes', () => {
 
   it('runs the compiled CLI --version subprocess', () => {
     const distCli = resolve(repoRoot, 'dist/cli.js');
-    const cliPath = existsSync(distCli) ? distCli : resolve(repoRoot, 'dist-test/src/cli.js');
+    const isolatedCli = resolve(dirname(fileURLToPath(import.meta.url)), '../src/cli.js');
+    const cliPath = existsSync(distCli) ? distCli : isolatedCli;
     const output = execFileSync(process.execPath, [cliPath, '--version'], {
       encoding: 'utf8',
     });

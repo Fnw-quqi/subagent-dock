@@ -31,11 +31,14 @@ import {
   SystemClock,
   TwoLevelSlotScheduler,
 } from './core/index.js';
+import { createDefaultEngineDrivers } from './engines/index.js';
 
 export * from './shared/index.js';
 export * from './storage/index.js';
 export * from './core/index.js';
 export * from './engines/index.js';
+export * from './daemon/index.js';
+export * from './mcp/index.js';
 
 export interface CreateSadockOrchestratorOptions {
   homeDir?: string;
@@ -86,7 +89,12 @@ export function createSadockOrchestrator(
     breaker,
     antiRecursion,
     manifestVerifier,
-    drivers: options.drivers ?? {},
+    drivers:
+      options.drivers ??
+      createDefaultEngineDrivers({
+        homeDir: homePaths.homeDir,
+        clock,
+      }),
     computeRequestFingerprint: options.requestFingerprintFn ?? computeRequestFingerprint,
     isProcessAlive: options.isProcessAlive ?? ((fp) => isProcessFingerprintAlive(fp)),
     daemonInfo: options.daemonInfo ?? defaultDaemonInfo,

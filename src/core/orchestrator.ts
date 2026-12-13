@@ -24,7 +24,7 @@ import {
   type InternalDispatchTaskInput, type InternalEngineKind, type InternalWaitRequest,
   type JobAttemptRecord, type JobCasPatch, type JobLogEntry, type JobRecord, type JobStatus,
   type JobSummaryView, type ListModelsRequest, type ListModelsResponse,
-  type ManifestVerificationResult, type ModelInfo,
+  type ManifestVerificationResult, type ModelInfo, type OrchestratorChangeEvent,
   type ProcessFingerprint, type ProcessLivenessProbe, type ReadonlyTier,
   type ReconciliationResult, type RequestFingerprintFn, type RetryClass,
   type RunningAttemptHandle, type SadockConfig, type SadockErrorCode, type SideEffectEvidence,
@@ -135,6 +135,7 @@ function fitSummaries<T extends WaitResponse>(payload: T): T {
     if (byteSize(payload) < MAX_STRUCTURED_CONTENT_BYTES) return payload;
     for (const job of payload.jobs) {
       const row = job as unknown as Record<string, unknown>;
+      if (limit <= 512) delete row['preview_lines'];
       for (const k of ['final_answer', 'error_message', 'name', 'model', 'provider', 'channel', 'session_id']) {
         const text = row[k];
         if (typeof text === 'string') row[k] = compact(text, limit);
@@ -169,6 +170,8 @@ export class SadockOrchestrator implements IDaemonClient {
   private readonly adoptedPolls = new Map<string, TimerHandle>();
   private readonly cancellations = new Map<string, Promise<void>>();
   private readonly waiters = new Set<() => void>();
+  private readonly listeners = new Set<(event: OrchestratorChangeEvent) => void>();
+  private readonly previews = new Map<string, string[]>();
   private readonly changedAt = new Map<string, number>();
   private version = 0;
 
@@ -209,10 +212,59 @@ export class SadockOrchestrator implements IDaemonClient {
     });
   }
 
-  private notify(id?: string): void {
+  onStateChange(listener: (event: OrchestratorChangeEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  getSnapshotVersion(): number {
+    return this.version;
+  }
+
+  hasActiveWork(): boolean {
+    if (this.active.size > 0 || this.cancellations.size > 0 || this.adoptedPolls.size > 0) {
+      return true;
+    }
+    for (const job of this.jobs.values()) {
+      if (!isTerminalStatus(job.status)) return true;
+    }
+    return false;
+  }
+
+  private notify(id?: string, reason = 'state_change'): void {
     this.version++;
     if (id !== undefined) this.changedAt.set(id, this.version);
     for (const wake of this.waiters) wake();
+    if (this.listeners.size > 0) {
+      const event: OrchestratorChangeEvent = {
+        snapshot_version: this.version,
+        reason,
+        ...(id === undefined ? {} : { job_id: id }),
+        changed_at: this.clock.nowIso(),
+      };
+      for (const listener of this.listeners) {
+        try {
+          listener(event);
+        } catch {
+          // Never allow an external subscriber error to disrupt the single-actor mailbox.
+        }
+      }
+    }
+  }
+
+  private recordLogPreview(id: string, rawText: string): void {
+    const incoming = rawText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .map((line) => compact(line, 160));
+    if (incoming.length === 0) return;
+    const prev = this.previews.get(id) ?? [];
+    const next = [...prev, ...incoming].slice(-3);
+    this.previews.set(id, next);
+    this.notify(id, 'job_log');
   }
 
   private remember(job: JobRecord): void {
@@ -345,7 +397,8 @@ export class SadockOrchestrator implements IDaemonClient {
     const channel = typeof mockChannel === 'string' && mockChannel.trim() ? mockChannel
       : entry?.channel ?? descriptor?.channel ?? provider ?? (Object.hasOwn(this.config.channels, model) ? model : engine);
     return { engine, model, ...(provider === undefined ? {} : { provider }), channel, readonly_tier,
-      enabled: entry?.enabled ?? engine === 'mock', available: discovery?.probe.available === true };
+      enabled: entry?.enabled ?? (engine === 'mock' || (this.config.allowlist.length === 0 && descriptor !== undefined)),
+      available: discovery?.probe.available === true };
   }
 
   async listModels(raw: ListModelsRequest = {}): Promise<ListModelsResponse> {
@@ -356,22 +409,43 @@ export class SadockOrchestrator implements IDaemonClient {
       for (const [kind, info] of results) this.discovery.set(kind, info);
       const models: ModelInfo[] = [];
       const other = new Set<string>();
+      const zeroConfigAutoDiscovery = this.config.allowlist.length === 0;
       for (const { catalog } of results.values()) {
         for (const text of catalog.non_allowlisted_summary) other.add(text);
-        for (const item of catalog.models) {
-          if (!this.config.allowlist.some(m => m.engine === item.engine && m.model === item.model && (!m.provider || item.provider === m.provider))) {
-            other.add(`${item.engine}:${item.model}`);
+        if (zeroConfigAutoDiscovery) {
+          for (const item of catalog.models) {
+            const { provider, channel, readonly_tier } = this.model(item);
+            models.push(omitUndefined({
+              engine: item.engine,
+              model: item.model,
+              provider,
+              channel,
+              readonly_tier,
+              enabled: true,
+              display_name: item.display_name ?? item.model,
+              max_effort: item.max_effort ?? 'default',
+              quota: item.quota,
+              breaker_state: this.breaker.getState(channel),
+            }) as ModelInfo);
+          }
+        } else {
+          for (const item of catalog.models) {
+            if (!this.config.allowlist.some(m => m.engine === item.engine && m.model === item.model && (!m.provider || item.provider === m.provider))) {
+              other.add(`${item.engine}:${item.model}`);
+            }
           }
         }
       }
-      for (const entry of this.config.allowlist) {
-        const { engine, model, enabled } = entry;
-        if (!req.include_disabled && !enabled) continue;
-        const { provider, channel, readonly_tier } = this.model(entry);
-        const d = this.discovery.get(engine)?.catalog.models.find(m => m.model === model && (!provider || !m.provider || provider === m.provider));
-        models.push(omitUndefined({ engine, model, provider, channel, readonly_tier, enabled,
-          display_name: entry.display_name ?? d?.display_name ?? model, max_effort: entry.max_effort ?? d?.max_effort ?? 'default',
-          quota: d?.quota, breaker_state: this.breaker.getState(channel) }) as ModelInfo);
+      if (!zeroConfigAutoDiscovery) {
+        for (const entry of this.config.allowlist) {
+          const { engine, model, enabled } = entry;
+          if (!req.include_disabled && !enabled) continue;
+          const { provider, channel, readonly_tier } = this.model(entry);
+          const d = this.discovery.get(engine)?.catalog.models.find(m => m.model === model && (!provider || !m.provider || provider === m.provider));
+          models.push(omitUndefined({ engine, model, provider, channel, readonly_tier, enabled,
+            display_name: entry.display_name ?? d?.display_name ?? model, max_effort: entry.max_effort ?? d?.max_effort ?? 'default',
+            quota: d?.quota, breaker_state: this.breaker.getState(channel) }) as ModelInfo);
+        }
       }
       return { models, non_allowlisted_summary: [...other], engines: this.probes(), server_version: this.info().version,
         max_batch_items: DEFAULT_MAX_BATCH_ITEMS, global_max_concurrent: this.config.global_max_concurrent };
@@ -767,6 +841,7 @@ export class SadockOrchestrator implements IDaemonClient {
                 this.post(async () => {
                   if (this.jobs.has(id)) {
                     await this.ledger.appendLog(id, { ts: this.clock.nowIso(), stream, text });
+                    this.recordLogPreview(id, text);
                   }
                 });
               } finally { await file.close(); }
@@ -845,7 +920,10 @@ export class SadockOrchestrator implements IDaemonClient {
           writePaths: job.write_paths, logPaths: { stdout: resolve(this.ledger.ledgerDir, job.job_id, `attempt-${attemptNumber}.stdout.log`),
             stderr: resolve(this.ledger.ledgerDir, job.job_id, `attempt-${attemptNumber}.stderr.log`) }, env,
           engineBinOverride: override, strictHardSandbox: this.config.strict_hard_sandbox, metadata: job.metadata,
-          onLog: (entry: Omit<JobLogEntry, 'seq'>) => this.post(async () => { await this.ledger.appendLog(job.job_id, entry); }),
+          onLog: (entry: Omit<JobLogEntry, 'seq'>) => this.post(async () => {
+            await this.ledger.appendLog(job.job_id, entry);
+            this.recordLogPreview(job.job_id, entry.text);
+          }),
         }) as EngineAttemptContext;
         handle = await driver.spawnAttempt(context);
       } catch (err) { error = err; }
@@ -1157,12 +1235,14 @@ export class SadockOrchestrator implements IDaemonClient {
   }
 
   private summary(job: JobRecord, replayed = false): JobSummaryView {
+    const preview = this.previews.get(job.job_id);
     const out = omitUndefined({
       job_id: job.job_id, batch_id: job.batch_id, idempotency_key: job.idempotency_key, name: job.name, channel: job.channel,
       model: job.model, engine: job.engine === 'mock' ? 'dsh' as const : job.engine, provider: job.provider,
       permission_mode: job.permission_mode, readonly_tier: job.readonly_tier, status: job.status,
       state_version: job.state_version, attempts_count: job.attempts.length,
       error_code: job.error_code, error_message: job.error_message, session_id: job.session_id, final_answer: job.final_answer,
+      preview_lines: preview && preview.length > 0 ? [...preview] : undefined,
     }) as JobSummaryView;
     if (replayed) out.replayed_from_idempotency = true;
     return out;
@@ -1322,7 +1402,11 @@ export class SadockOrchestrator implements IDaemonClient {
     }
     if (req.action === 'reset_breaker') {
       const channel = req.target_id!;
-      await this.request(async () => { this.breaker.reset(channel); await this.thawChannel(channel); });
+      await this.request(async () => {
+        this.breaker.reset(channel);
+        await this.thawChannel(channel);
+        this.notify(undefined, 'breaker_reset');
+      });
       return { ok: true, action: req.action, affected_ids: [channel], message: 'Circuit breaker reset.' };
     }
     const id = req.target_id!;
@@ -1355,6 +1439,7 @@ export class SadockOrchestrator implements IDaemonClient {
       this.configure(saved.config);
       for (const [kind, info] of await this.discover(false, true)) this.discovery.set(kind, info);
       await this.pump();
+      this.notify(undefined, 'config_saved');
       return { config: this.options.configStore.toUiView(saved.config, this.probes()).config,
         ...(saved.backupPath === undefined ? {} : { backup_path: saved.backupPath }) };
     });
@@ -1366,6 +1451,7 @@ export class SadockOrchestrator implements IDaemonClient {
     const probed = await this.discover(true, false);
     return this.request(() => {
       for (const [kind, info] of probed) this.discovery.set(kind, info);
+      this.notify(undefined, 'engines_probed');
       return { engines: this.probes() };
     });
   }

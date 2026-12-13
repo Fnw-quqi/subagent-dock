@@ -777,6 +777,7 @@ describe('M2 Wave 4 crash recovery, write-lock safety, payload budgets, and 300-
       await flushMicrotasks();
       await settleOrchestrator(orch);
     });
+    await orch.wait({ job_ids: [jVerify.job_id], wait_timeout_sec: 2 });
     const verifyDetail = await orch.detail({ job_id: jVerify.job_id });
     assert.equal(verifyDetail.job.status, 'succeeded');
     assert.deepEqual(verifyDetail.modified_files, ['out.bin']);

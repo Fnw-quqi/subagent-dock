@@ -9,14 +9,21 @@
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  executeAsyncCliSubcommand,
+  isImplementedAsyncSubcommand,
+  openUrlInDefaultBrowser,
+  type CliIo,
+} from './cli/commands.js';
+import {
+  ensureDaemonRunning,
+  loadDashboardHtml,
+  startSadockDaemon,
+  type CliDaemonBindings,
+} from './daemon/index.js';
 import { CLI_NAME, PACKAGE_NAME, VERSION } from './shared/constants.js';
 
-export { VERSION };
-
-export interface CliIo {
-  stdout?: (line: string) => void;
-  stderr?: (line: string) => void;
-}
+export { VERSION, type CliIo };
 
 const PLANNED_SUBCOMMANDS: ReadonlySet<string> = new Set([
   'mcp',
@@ -99,6 +106,13 @@ export function runCli(
     return 0;
   }
 
+  if (isImplementedAsyncSubcommand(first)) {
+    stderr(
+      `${CLI_NAME}: subcommand "${first}" requires async execution via runCliAsync(). Run "${CLI_NAME} --help" for usage.`,
+    );
+    return 1;
+  }
+
   if (PLANNED_SUBCOMMANDS.has(first)) {
     stderr(
       `${CLI_NAME}: subcommand "${first}" is planned for v0.1 and not yet implemented in v${VERSION}. Run "${CLI_NAME} --help" for usage.`,
@@ -112,6 +126,41 @@ export function runCli(
   return 1;
 }
 
+const DEFAULT_CLI_BINDINGS: CliDaemonBindings = {
+  ensureDaemonRunning,
+  startSadockDaemon,
+  loadDashboardHtml,
+  openExternalUrl: openUrlInDefaultBrowser,
+};
+
+export async function runCliAsync(
+  argv: readonly string[] = [],
+  io: CliIo = {},
+  bindings: Partial<CliDaemonBindings> = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<number> {
+  const first = argv[0];
+  if (isImplementedAsyncSubcommand(first)) {
+    const resolvedBindings: CliDaemonBindings = {
+      ensureDaemonRunning: bindings.ensureDaemonRunning ?? DEFAULT_CLI_BINDINGS.ensureDaemonRunning,
+      startSadockDaemon: bindings.startSadockDaemon ?? DEFAULT_CLI_BINDINGS.startSadockDaemon,
+      loadDashboardHtml: bindings.loadDashboardHtml ?? DEFAULT_CLI_BINDINGS.loadDashboardHtml,
+      openExternalUrl: bindings.openExternalUrl ?? DEFAULT_CLI_BINDINGS.openExternalUrl,
+    };
+    return executeAsyncCliSubcommand(argv, io, resolvedBindings, env);
+  }
+  return runCli(argv, io);
+}
+
 if (isDirectExecution(import.meta.url, process.argv[1])) {
-  process.exitCode = runCli(process.argv.slice(2));
+  void runCliAsync(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (err: unknown) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error(`${CLI_NAME}: ${detail}`);
+      process.exitCode = 1;
+    },
+  );
 }

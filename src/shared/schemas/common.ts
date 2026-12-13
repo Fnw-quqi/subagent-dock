@@ -175,6 +175,7 @@ export const JobSummaryViewSchema = z.object({
   attempts_count: NonNegativeIntSchema,
   duration_ms: NonNegativeIntSchema.optional(),
   replayed_from_idempotency: z.boolean().optional(),
+  preview_lines: z.array(z.string()).max(3).optional(),
 }).strict();
 
 export const JobRecordSchema = z.object({

@@ -52,12 +52,16 @@ import type {
 } from './types.js';
 
 export const DAEMON_ROUTES = {
+  ROOT: '/',
   HEALTHZ: '/healthz',
   AUTH_EXCHANGE: '/auth/exchange',
+  AUTH_LAUNCH_CODE: '/api/v1/auth/launch-code',
   MODELS: '/api/v1/models',
   VALIDATE: '/api/v1/validate',
   DISPATCH: '/api/v1/dispatch',
+  INTERNAL_DISPATCH: '/api/v1/internal/dispatch',
   WAIT: '/api/v1/wait',
+  INTERNAL_WAIT: '/api/v1/internal/wait',
   DETAIL: '/api/v1/detail',
   DASHBOARD: '/api/v1/dashboard',
   APP_SNAPSHOT: '/api/v1/app/snapshot',
@@ -65,10 +69,40 @@ export const DAEMON_ROUTES = {
   APP_JOB_ACTION: '/api/v1/app/job-action',
   APP_CONFIG: '/api/v1/app/config',
   APP_PROBE_ENGINES: '/api/v1/app/probe-engines',
+  BRIDGE_LEASE: '/api/v1/internal/bridge-lease',
   SSE_TICKET: '/api/v1/sse/ticket',
   SSE_EVENTS: '/api/v1/sse/events',
   SHUTDOWN: '/api/v1/shutdown',
 } as const;
+
+export interface OrchestratorChangeEvent {
+  readonly snapshot_version: number;
+  readonly reason: string;
+  readonly job_id?: string | undefined;
+  readonly changed_at: string;
+}
+
+export interface BridgeLeaseRequest {
+  readonly bridge_id: string;
+  readonly host: HostKind;
+  readonly pid: number;
+}
+
+export interface BridgeLeaseResponse {
+  readonly bridge_id: string;
+  readonly expires_at_ms: number;
+}
+
+export interface LaunchCodeMintResponse {
+  readonly code: string;
+  readonly expires_at_ms: number;
+  readonly url: string;
+}
+
+export interface SseTicketResponse {
+  readonly ticket: string;
+  readonly expires_at_ms: number;
+}
 
 export interface IdempotencyLookupResult {
   state: 'new' | 'existing_match' | 'existing_conflict';
