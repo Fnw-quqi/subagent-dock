@@ -29,13 +29,16 @@ export const PublicDispatchTaskInputSchema = z.object({
   engine: EngineKindSchema,
   model: NonEmptyStringSchema,
   provider: NonEmptyStringSchema.optional(),
-  prompt: NonEmptyStringSchema,
+  prompt: NonEmptyStringSchema.optional(),
+  prompt_file: AbsolutePathSchema.optional(),
   cwd: AbsolutePathSchema,
   permission_mode: PermissionModeSchema,
   idempotency_key: NonEmptyStringSchema,
   session_id: NonEmptyStringSchema.optional(),
   reasoning_effort: NonEmptyStringSchema.optional(),
   timeout_sec: PositiveIntSchema.optional(),
+  stream_idle_timeout_sec: PositiveIntSchema.max(3600).optional(),
+  allow_non_whitelisted: z.boolean().optional(),
   auto_resume: z.boolean().optional(),
   write_paths: z.array(AbsolutePathSchema).min(1).optional(),
   completion_manifest: CompletionManifestSpecSchema.optional(),
@@ -43,13 +46,21 @@ export const PublicDispatchTaskInputSchema = z.object({
 
 type BatchTask = Pick<
   z.infer<typeof PublicDispatchTaskInputSchema>,
-  'idempotency_key' | 'permission_mode' | 'write_paths'
+  'idempotency_key' | 'permission_mode' | 'write_paths' | 'prompt' | 'prompt_file'
 >;
 
 function refineTaskBatch(tasks: readonly BatchTask[], ctx: z.RefinementCtx): void {
   const seen = new Set<string>();
   const writerCount = tasks.filter((task) => task.permission_mode !== 'read-only').length;
   for (const [index, task] of tasks.entries()) {
+    // Keep the task itself a plain ZodObject so MCP can publish all item properties.
+    if ((task.prompt === undefined) === (task.prompt_file === undefined)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [index, 'prompt'],
+        message: 'Provide exactly one of prompt or prompt_file',
+      });
+    }
     if (seen.has(task.idempotency_key)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -215,21 +226,8 @@ export const BridgeTrustContextSchema = z.object({
   capability_token: NonEmptyStringSchema.optional(),
 }).strict();
 
-export const InternalDispatchTaskInputSchema = z.object({
-  name: NonEmptyStringSchema,
+export const InternalDispatchTaskInputSchema = PublicDispatchTaskInputSchema.extend({
   engine: InternalEngineKindSchema,
-  model: NonEmptyStringSchema,
-  provider: NonEmptyStringSchema.optional(),
-  prompt: NonEmptyStringSchema,
-  cwd: AbsolutePathSchema,
-  permission_mode: PermissionModeSchema,
-  idempotency_key: NonEmptyStringSchema,
-  session_id: NonEmptyStringSchema.optional(),
-  reasoning_effort: NonEmptyStringSchema.optional(),
-  timeout_sec: PositiveIntSchema.optional(),
-  auto_resume: z.boolean().optional(),
-  write_paths: z.array(AbsolutePathSchema).min(1).optional(),
-  completion_manifest: CompletionManifestSpecSchema.optional(),
   metadata: z.record(z.unknown()).optional(),
 }).strict();
 

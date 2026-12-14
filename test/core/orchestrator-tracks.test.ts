@@ -2,16 +2,16 @@
  * Real ledger/config/scheduler/breaker on a throwaway home; virtual clock, so retry delays are observed instead of
  * waited out; engine exits are test-controlled through MockEngineDriver. */
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { MockEngineDriver, type MockResultFactory } from '../../src/core/mock-engine-driver.js';
 import {
   DEFAULT_CONTENTION_RETRY_DELAY_MS, ERROR_TAXONOMY, MAX_BACKOFF_R_BUDGET_MS, SadockError, TwoLevelSlotScheduler, YamlConfigStore, createSadockOrchestrator, isTerminalStatus,
-  resolveHomePaths, type ChannelRule, type DispatchResponse, type EngineAttemptContext, type EngineAttemptOutcome, type IConfigStore, type IClock, type IEngineDriver,
+  computeRequestFingerprint, resolveHomePaths, type ChannelRule, type DispatchResponse, type EngineAttemptContext, type EngineAttemptOutcome, type IConfigStore, type IClock, type IEngineDriver,
   type InternalDispatchRequest, type JobStatus, type JobSummaryView, type PermissionMode, type SadockConfig, type SadockErrorCode, type SadockOrchestrator, type SideEffectEvidence,
-  type TimerHandle, type WaitResponse,
+   type DiscoveredModelDescriptor, type InternalEngineKind, type TimerHandle, type WaitResponse,
 } from '../../src/index.js';
 
 /** Timers fire only when a test advances time. */
@@ -60,10 +60,11 @@ const states = async (orch: SadockOrchestrator, ...ids: string[]): Promise<JobSt
 const tracks = async (orch: SadockOrchestrator, id: string) => ((await orch.detail({ job_id: id, sections: ['attempts'] })).attempts ?? [])
   .map(attempt => [attempt.retry_class, attempt.reason, attempt.duration_ms] as const);
 const cancel = (orch: SadockOrchestrator, ...ids: string[]): Promise<WaitResponse> => orch.wait({ job_ids: ids, cancel: true, wait_timeout_sec: 0 });
+type ArmOptions = { config?: Partial<SadockConfig>; engine?: InternalEngineKind; modelDirectory?: readonly (string | Partial<DiscoveredModelDescriptor> & Pick<DiscoveredModelDescriptor, 'model'>)[] };
 
 /** Real stores on a throwaway home; only the clock and the engine are substituted. Mock channel: `slots` wide, no fallback.
  * `release` unblocks anything the test parked before shutdown. */
-async function arm(t: TestContext, maxTrackB: number, slots: number, result: MockResultFactory, wrap: (driver: IEngineDriver) => IEngineDriver = d => d, release: () => void = () => undefined) {
+async function arm(t: TestContext, maxTrackB: number, slots: number, result: MockResultFactory, wrap: (driver: IEngineDriver) => IEngineDriver = d => d, release: () => void = () => undefined, options: ArmOptions = {}) {
   const dir = mkdtempSync(join(realpathSync(tmpdir()), 'sadock-rt6-'));
   const homePaths = resolveHomePaths(dir);
   const store = new YamlConfigStore(homePaths);
@@ -75,15 +76,22 @@ async function arm(t: TestContext, maxTrackB: number, slots: number, result: Moc
     load: async () => {
       const base = await store.load();
       const template = (Object.values(base.channels)[0] ?? { max_concurrent: 1 }) as ChannelRule;
-      return { ...base, allowlist: [], global_max_concurrent: slots, strict_hard_sandbox: false,
-        auto_resume: { ...base.auto_resume, enabled: true, max_track_a_rounds: 2, max_track_b_retries: maxTrackB },
-        channels: { mock: { ...template, max_concurrent: slots, fallback_models: [] } } };
+      return { ...base, ...options.config, allowlist: options.config?.allowlist ?? [],
+        global_max_concurrent: options.config?.global_max_concurrent ?? slots,
+        strict_hard_sandbox: options.config?.strict_hard_sandbox ?? false,
+        auto_resume: { ...base.auto_resume, ...options.config?.auto_resume, enabled: true, max_track_a_rounds: 2, max_track_b_retries: maxTrackB },
+        channels: { mock: { ...template, max_concurrent: slots, fallback_models: [] }, ...options.config?.channels } };
     },
     saveUiPatch: (version, patch) => store.saveUiPatch(version, patch), setEngineBin: (engine, path) => store.setEngineBin(engine, path),
     toUiView: (config, engines) => store.toUiView(config, engines),
   };
-  const engine = new MockEngineDriver({ defaultScript: { result: ctx => { seen.push(ctx); return ctx.model === 'rt6-probe' ? DONE : result(ctx); } } });
-  const { orchestrator: orch } = createSadockOrchestrator({ homePaths, clock, configStore, scheduler, allowMockEngine: true, drivers: [wrap(engine)] });
+  const engine = new MockEngineDriver({
+    ...(options.engine === undefined ? {} : { engine: options.engine }),
+    ...(options.modelDirectory === undefined ? {} : { modelDirectory: options.modelDirectory }),
+    defaultScript: { result: ctx => { seen.push(ctx); return ctx.model === 'rt6-probe' ? DONE : result(ctx); } } });
+  const mockEngine = options.engine && options.engine !== 'mock' ? new MockEngineDriver({ engine: 'mock' }) : undefined;
+  const drivers = mockEngine ? [wrap(engine), mockEngine] : [wrap(engine)];
+  const { orchestrator: orch } = createSadockOrchestrator({ homePaths, clock, configStore, scheduler, allowMockEngine: true, drivers });
   t.after(async () => { release(); await orch.shutdown(); rmSync(dir, { recursive: true, force: true }); });
   return { dir, clock, orch, scheduler, seen, W: await writableMode(orch, sub(dir, 'probe')) };
 }
@@ -253,4 +261,98 @@ test('open channel without fallback: a new dispatch gets CHANNEL_BREAKER_OPEN(50
   const before = (await orch.appSnapshot()).totals.total_jobs;
   await rejects(send(orch, [task(sub(dir, 'w-late'), W, { model: 'canary' })]), 'CHANNEL_BREAKER_OPEN', 503);
   assert.equal((await orch.appSnapshot()).totals.total_jobs, before, 'a rejected dispatch admits nothing');
+});
+
+test('prompt_file is bounded, UTF-8, non-symlink input resolved before validation, fingerprinting, and admission', async (t) => {
+  const body = 'exact prompt text\nwith UTF-8: 核心编排';
+  const { orch, seen, dir } = await arm(t, 1, 2, () => DONE, d => d, () => undefined, {
+    engine: 'dsh', modelDirectory: [{ engine: 'dsh', model: 'dispatch-model', channel: 'dsh-prompt', display_name: 'Dispatch', max_effort: 'high', readonly_tier: 1 }],
+  });
+  const file = join(dir, 'prompt.md');
+  writeFileSync(file, body, 'utf8');
+  const fileTask = task(dir, 'read-only', {
+    engine: 'dsh', model: 'dispatch-model', name: 'file prompt', idempotency_key: 'file-prompt-key',
+    prompt: undefined, prompt_file: file,
+  });
+
+  const before = await orch.validate({ tasks: [fileTask] } as never);
+  assert.equal(before.verdicts[0]?.valid, true);
+  const first = await send(orch, [fileTask]);
+  assert.equal(seen.find(ctx => ctx.jobId === first.jobs[0]!.job_id)?.prompt, body);
+
+  const inlineTask: Record<string, unknown> = { ...fileTask, prompt: body };
+  delete inlineTask['prompt_file'];
+  const fingerprint = computeRequestFingerprint(inlineTask as never);
+  assert.notEqual(fingerprint, computeRequestFingerprint({ ...inlineTask, stream_idle_timeout_sec: 2 } as never));
+  assert.notEqual(fingerprint, computeRequestFingerprint({ ...inlineTask, allow_non_whitelisted: true } as never));
+  const replay = await send(orch, [inlineTask]);
+  assert.equal(replay.jobs[0]?.job_id, first.jobs[0]?.job_id, 'same resolved prompt text replays independent of source path');
+  assert.equal(seen.filter(ctx => ctx.jobId === first.jobs[0]!.job_id).length, 1);
+  assert.equal((await orch.validate({ tasks: [inlineTask] } as never)).verdicts[0]?.idempotency_state, 'existing_match');
+  await rejects(send(orch, [{ ...inlineTask, prompt: 'changed content' }]), 'IDEMPOTENCY_CONFLICT', 409);
+
+  const oversized = join(dir, 'oversized-prompt.txt');
+  const oversizedBytes = Buffer.alloc(1_048_577, 0x61);
+  writeFileSync(oversized, oversizedBytes);
+  const link = join(dir, 'prompt-link.md');
+  symlinkSync(file, link);
+  const invalidUtf8 = join(dir, 'invalid-utf8.md');
+  writeFileSync(invalidUtf8, Buffer.from([0xff, 0xfe]));
+  const missing = join(dir, 'missing-prompt.md');
+  const admittedBeforeInvalidFiles = (await orch.appSnapshot()).totals.total_jobs;
+  for (const [index, promptFile] of [oversized, link, invalidUtf8, missing].entries()) {
+    await rejects(send(orch, [{ ...fileTask, idempotency_key: `invalid-prompt-${index}`, prompt_file: promptFile }]), 'INVALID_ARGUMENT', 400);
+  }
+  await rejects(send(orch, [{ ...fileTask, idempotency_key: 'both-prompts', prompt: body, prompt_file: file }]), 'INVALID_ARGUMENT', 400);
+  await rejects(send(orch, [{ ...fileTask, idempotency_key: 'no-prompt', prompt: undefined, prompt_file: undefined }]), 'INVALID_ARGUMENT', 400);
+  const invalidValidate = await orch.validate({ tasks: [{ ...fileTask, prompt_file: missing }] } as never);
+  assert.equal(invalidValidate.verdicts[0]?.valid, false);
+  assert.ok(invalidValidate.verdicts[0]?.errors.some(error => error.includes('INVALID_ARGUMENT')));
+  assert.equal((await orch.appSnapshot()).totals.total_jobs, admittedBeforeInvalidFiles, 'unsafe prompt files never admit jobs');
+});
+
+test('task stream-idle timeout wins over the longest matching channel rule and is persisted for retries', async (t) => {
+  const rules = {
+    'fragile-relay/*': { stream_idle_timeout_sec: 5 },
+    'provider-responses/fragile-relay/*': { stream_idle_timeout_sec: 11 },
+    'provider-responses/fragile-relay/exact': { stream_idle_timeout_sec: 13 },
+  };
+  const { orch, seen, dir } = await arm(t, 1, 4, () => DONE, d => d, () => undefined, { config: { channels: rules } });
+  const tasks = [
+    task(sub(dir, 'timeout-a'), 'read-only', { model: 'task-override', metadata: { channel: 'provider-responses/fragile-relay/grok-4.7' }, stream_idle_timeout_sec: 3 }),
+    task(sub(dir, 'timeout-b'), 'read-only', { model: 'nested-rule', metadata: { channel: 'provider-responses/fragile-relay/grok-4.7-build-fast' } }),
+    task(sub(dir, 'timeout-c'), 'read-only', { model: 'exact-rule', metadata: { channel: 'provider-responses/fragile-relay/exact' } }),
+  ];
+  const response = await send(orch, tasks);
+  const byModel = new Map(seen.filter(ctx => response.jobs.some(job => job.job_id === ctx.jobId)).map(ctx => [ctx.model, ctx.streamIdleTimeoutMs]));
+  assert.deepEqual([...byModel], [['task-override', 3_000], ['nested-rule', 11_000], ['exact-rule', 13_000]]);
+});
+
+test('allow_non_whitelisted only admits discovered non-allowlisted models with safety gates intact', async (t) => {
+  const hidden: DiscoveredModelDescriptor[] = [
+    { engine: 'dsh', model: 'hidden-model', display_name: 'Hidden', channel: 'hidden-pool', max_effort: 'high', readonly_tier: 1 },
+    { engine: 'dsh', model: 'hidden-tier-2', display_name: 'Tier 2', channel: 'hidden-pool', max_effort: 'high', readonly_tier: 2 },
+  ];
+  const config: Partial<SadockConfig> = {
+    allowlist: [{ engine: 'dsh', model: 'some-other-configured-model', enabled: true }],
+    strict_hard_sandbox: true,
+  };
+  const { orch, dir } = await arm(t, 1, 2, () => DONE, driver => ({
+    engine: driver.engine,
+    probe: options => driver.probe(options),
+    listModels: async options => ({ ...(await driver.listModels(options)), non_allowlisted_models: hidden }),
+    spawnAttempt: ctx => driver.spawnAttempt(ctx),
+  }), () => undefined, {
+    config, engine: 'dsh', modelDirectory: [{ engine: 'dsh', model: 'some-other-configured-model', channel: 'configured', max_effort: 'high', readonly_tier: 1 }],
+  });
+  const base = task(sub(dir, 'hidden-work'), 'read-only', {
+    engine: 'dsh', model: 'hidden-model', allow_non_whitelisted: undefined,
+  });
+  await rejects(send(orch, [base]), 'INVALID_REQUEST', 400);
+  await rejects(send(orch, [{ ...base, idempotency_key: 'tier-2-hidden', model: 'hidden-tier-2', allow_non_whitelisted: true }]), 'INVALID_REQUEST', 400);
+  const allowed = await send(orch, [{ ...base, allow_non_whitelisted: true }]);
+  await settle(orch);
+  assert.deepEqual(await states(orch, allowed.jobs[0]!.job_id), ['succeeded']);
+  await rejects(send(orch, [base]), 'IDEMPOTENCY_CONFLICT', 409);
+  await rejects(send(orch, [{ ...base, idempotency_key: 'not-discovered', model: 'not-discovered', allow_non_whitelisted: true }]), 'INVALID_REQUEST', 400);
 });

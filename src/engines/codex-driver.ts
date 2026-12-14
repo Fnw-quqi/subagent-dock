@@ -2,8 +2,10 @@
  * sadock-owned `codex exec` driver (PRD §2.3 Engine A, §3.1.1, §4.3).
  * Sandbox, approval, `--json`, and model overrides are always placed before `resume`.
  */
-import { isAbsolute, resolve } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { isAbsolute, join, resolve } from 'node:path';
 import { clearTimeout, setTimeout } from 'node:timers';
+import { parse as parseToml } from 'smol-toml';
 import { SADOCK_ERROR_CODES, SadockError, type SadockErrorCode } from '../shared/errors.js';
 import type {
   EngineAttemptContext,
@@ -11,6 +13,7 @@ import type {
   EngineModelCatalog,
   IEngineDriver,
   RunningAttemptHandle,
+  DiscoveredModelDescriptor,
 } from '../shared/contracts.js';
 import type { EngineProbeInfo, ReadonlyTier, SideEffectEvidence, TokenUsageSummary } from '../shared/types.js';
 import type {
@@ -20,12 +23,18 @@ import type {
   ManagedProcessExit,
   ManagedProcessHandle,
 } from './contracts.js';
-import { CodexSandboxConformanceProber } from './codex-conformance.js';
+import {
+  CodexSandboxConformanceProber,
+  buildCodexIsolationOverrides,
+  readCodexMcpServerNames,
+} from './codex-conformance.js';
 
 export interface CodexExecDriverDeps {
   readonly binaryDiscovery: IBinaryDiscovery;
   readonly processRunner: IProcessRunner;
   readonly conformanceProber?: CodexSandboxConformanceProber | undefined;
+  /** Optional Codex home used only for local model/config discovery. */
+  readonly codexHomeDir?: string | undefined;
   /** Default false so a normal probe does not spend a Codex turn. */
   readonly runConformanceOnProbe?: boolean | undefined;
 }
@@ -36,6 +45,10 @@ export interface BuildCodexExecArgsOptions {
   readonly platform?: NodeJS.Platform | undefined;
   /** `auto`: stdin for shims, long/multiline prompts and unsafe argv values. */
   readonly promptVia?: 'auto' | 'stdin' | 'argv' | undefined;
+  /** Add per-invocation overrides that disable desktop notifications and nested MCP. */
+  readonly isolateConfig?: boolean | undefined;
+  /** Explicit MCP server names from config.toml to disable via `mcp_servers.<name>.enabled=false`. */
+  readonly disabledMcpServers?: readonly string[] | undefined;
 }
 
 export interface CodexExecArgPlan {
@@ -404,6 +417,114 @@ function promptUsesStdin(prompt: string, options: BuildCodexExecArgsOptions | un
   return prompt.length > 8_192 || prompt.startsWith('-') || /[\r\n\0]/.test(prompt);
 }
 
+type CodexModelCatalog = EngineModelCatalog & {
+  /** Hidden descriptors are retained for explicit allow_non_whitelisted dispatch. */
+  readonly non_allowlisted_models: readonly DiscoveredModelDescriptor[];
+};
+
+const CODEX_EFFORT_PRIORITY = ['max', 'ultra', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none'] as const;
+
+function nonEmptyModelText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = value.trim();
+  if (!text || /[\r\n\0]/.test(text)) return undefined;
+  return text;
+}
+
+function modelEffort(value: unknown, fallback: unknown): string {
+  const supported: string[] = [];
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const raw = typeof item === 'string' ? item : asRecord(item)?.effort;
+      const effort = nonEmptyModelText(raw)?.toLowerCase();
+      if (effort && !supported.includes(effort)) supported.push(effort);
+    }
+  }
+  for (const preferred of CODEX_EFFORT_PRIORITY) {
+    if (supported.includes(preferred)) return preferred;
+  }
+  return nonEmptyModelText(fallback) ?? supported[0] ?? 'default';
+}
+
+function codexModelDescriptor(
+  raw: Record<string, unknown> | undefined,
+  slug: string,
+  readonlyTier: ReadonlyTier,
+): DiscoveredModelDescriptor {
+  const displayName = nonEmptyModelText(raw?.display_name) ?? slug;
+  return {
+    engine: 'codex',
+    model: slug,
+    channel: `codex/${slug}`,
+    display_name: displayName,
+    max_effort: modelEffort(raw?.supported_reasoning_levels, raw?.default_reasoning_level),
+    readonly_tier: readonlyTier,
+  };
+}
+
+function catalogError(prefix: string, error: unknown): string {
+  return `${prefix}: ${messageOf(error)}`;
+}
+
+function parseCodexModelCatalog(
+  cacheText: string | undefined,
+  configText: string | undefined,
+  readonlyTier: ReadonlyTier,
+  errors: readonly string[] = [],
+): CodexModelCatalog {
+  const summaries = [...errors];
+  const entries = new Map<string, { descriptor: DiscoveredModelDescriptor; visibility: string | undefined }>();
+  let defaultModel: string | undefined;
+
+  if (configText !== undefined) {
+    try {
+      const config = asRecord(parseToml(configText));
+      defaultModel = nonEmptyModelText(config?.model);
+    } catch (error) {
+      summaries.push(catalogError('config.toml parse error', error));
+    }
+  }
+
+  if (cacheText !== undefined) {
+    try {
+      const root = asRecord(JSON.parse(cacheText));
+      const models = root?.models;
+      if (Array.isArray(models)) {
+        for (const item of models) {
+          const model = asRecord(item);
+          const slug = nonEmptyModelText(model?.slug);
+          if (!model || !slug || entries.has(slug)) continue;
+          const visibility = nonEmptyModelText(model.visibility)?.toLowerCase();
+          entries.set(slug, { descriptor: codexModelDescriptor(model, slug, readonlyTier), visibility });
+        }
+      } else {
+        summaries.push('models_cache.json does not contain a models array');
+      }
+    } catch (error) {
+      summaries.push(catalogError('models_cache.json parse error', error));
+    }
+  }
+
+  if (defaultModel && !entries.has(defaultModel)) {
+    entries.set(defaultModel, {
+      descriptor: codexModelDescriptor(undefined, defaultModel, readonlyTier),
+      visibility: 'list',
+    });
+  }
+
+  const models: DiscoveredModelDescriptor[] = [];
+  const nonAllowlisted: DiscoveredModelDescriptor[] = [];
+  for (const [slug, entry] of entries) {
+    const hidden = entry.visibility === 'hide';
+    if (entry.visibility === 'list' || slug === defaultModel) models.push(entry.descriptor);
+    if (hidden) {
+      nonAllowlisted.push(entry.descriptor);
+      summaries.push(`${entry.descriptor.channel}: not allowlisted`);
+    }
+  }
+  return { models, non_allowlisted_summary: summaries, non_allowlisted_models: nonAllowlisted };
+}
+
 /**
  * Argument order is part of the sandbox contract: `codex exec resume <id> --sandbox …`
  * is rejected (`unexpected argument`). Every override listed below stays before `resume`.
@@ -421,10 +542,13 @@ export function buildCodexExecArgs(
     `sandbox_mode="${mode}"`,
     '-c',
     'approval_policy="never"',
-    '--json',
-    '--model',
-    ctx.model,
   ];
+  if (options?.isolateConfig) {
+    // These overrides are intentionally before `resume`. They preserve auth, providers,
+    // service_tier, and project trust while preventing nested MCP/desktop callbacks.
+    args.push(...buildCodexIsolationOverrides(options.disabledMcpServers));
+  }
+  args.push('--json', '--model', ctx.model);
   const effort = ctx.reasoningEffort?.replace(/["\r\n]/g, '').trim();
   if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
   const session = ctx.sessionId?.trim();
@@ -737,10 +861,13 @@ class CodexTurnParser {
 export class CodexExecDriver implements IEngineDriver {
   readonly engine = 'codex' as const;
   private readonly runConformanceOnProbe: boolean;
+  private readonly codexHomeDir: string | undefined;
   private ownedProber: CodexSandboxConformanceProber | undefined;
 
   constructor(private readonly deps: CodexExecDriverDeps) {
     this.runConformanceOnProbe = deps.runConformanceOnProbe ?? false;
+    const home = deps.codexHomeDir?.trim();
+    this.codexHomeDir = home ? home : undefined;
   }
 
   async probe(options?: { forceRefresh?: boolean; binOverride?: string | undefined }): Promise<EngineProbeInfo> {
@@ -759,15 +886,21 @@ export class CodexExecDriver implements IEngineDriver {
     if (!discovered.available || !discovered.resolved_bin) {
       return this.toProbe(discovered, 3, discovered.error ?? 'Codex binary is unavailable.');
     }
-    if (!this.runConformanceOnProbe) return this.toProbe(discovered, discovered.readonly_tier);
+    // Normal discovery and list-model refreshes are cache-only. A real two-round probe is
+    // deliberately opt-in and force-refresh-only so `sadock_list_models(force_refresh=true)`
+    // never spends a Codex turn just to enumerate local metadata.
+    const executeConformance = this.runConformanceOnProbe && options?.forceRefresh === true;
     try {
       const result = await this.getProber().probe({
         resolvedBin: discovered.resolved_bin,
         ...(discovered.version !== undefined ? { version: discovered.version } : {}),
         ...(discovered.binary_mtime_ms !== undefined ? { binaryMtimeMs: discovered.binary_mtime_ms } : {}),
-        ...(options?.forceRefresh ? { forceRefresh: true } : {}),
+        ...(executeConformance ? { forceRefresh: true } : {}),
+        cacheOnly: !executeConformance,
       });
-      return this.toProbe(discovered, result.readonlyTier, result.warning ?? discovered.error);
+      const tier = executeConformance || result.cached ? result.readonlyTier : discovered.readonly_tier;
+      const warning = executeConformance || result.cached ? result.warning ?? discovered.error : discovered.error;
+      return this.toProbe(discovered, tier, warning);
     } catch (error) {
       return this.toProbe(discovered, 3, `Codex sandbox conformance probe failed: ${messageOf(error)}`);
     }
@@ -777,13 +910,47 @@ export class CodexExecDriver implements IEngineDriver {
     try {
       const discovered = await this.deps.binaryDiscovery.discover('codex', options);
       if (!discovered.available) {
-        return { models: [], non_allowlisted_summary: [discovered.error ?? 'codex: unavailable'] };
+        return {
+          models: [],
+          non_allowlisted_summary: [discovered.error ?? 'codex: unavailable'],
+          non_allowlisted_models: [],
+        } as CodexModelCatalog;
       }
+      if (!discovered.resolved_bin) {
+        return { models: [], non_allowlisted_summary: ['codex: binary path unavailable'], non_allowlisted_models: [] } as CodexModelCatalog;
+      }
+      let readonlyTier = discovered.readonly_tier;
+      try {
+        const cached = await this.getProber().probe({
+          resolvedBin: discovered.resolved_bin,
+          ...(discovered.version !== undefined ? { version: discovered.version } : {}),
+          ...(discovered.binary_mtime_ms !== undefined ? { binaryMtimeMs: discovered.binary_mtime_ms } : {}),
+          cacheOnly: true,
+        });
+        if (cached.cached) readonlyTier = cached.readonlyTier;
+      } catch {
+        // Model metadata remains useful when the optional local probe cache is unreadable.
+      }
+      if (!this.codexHomeDir) {
+        return parseCodexModelCatalog(undefined, undefined, readonlyTier);
+      }
+      const errors: string[] = [];
+      let cacheText: string | undefined;
+      let configText: string | undefined;
+      try {
+        cacheText = await readFile(join(this.codexHomeDir, 'models_cache.json'), 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') errors.push(catalogError('models_cache.json read error', error));
+      }
+      try {
+        configText = await readFile(join(this.codexHomeDir, 'config.toml'), 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') errors.push(catalogError('config.toml read error', error));
+      }
+      return parseCodexModelCatalog(cacheText, configText, readonlyTier, errors);
     } catch (error) {
-      return { models: [], non_allowlisted_summary: [messageOf(error)] };
+      return { models: [], non_allowlisted_summary: [messageOf(error)], non_allowlisted_models: [] } as CodexModelCatalog;
     }
-    // v0.1 does not call `codex exec` here. Allowlisted models inherit the probe tier.
-    return { models: [], non_allowlisted_summary: [] };
   }
 
   async spawnAttempt(ctx: EngineAttemptContext): Promise<RunningAttemptHandle> {
@@ -797,7 +964,13 @@ export class CodexExecDriver implements IEngineDriver {
       throw new SadockError('ENGINE_UNAVAILABLE', discovered.error ?? 'Codex binary is unavailable.');
     }
     const binaryPath = discovered.resolved_bin;
-    const plan = buildCodexExecArgs(ctx, { binaryPath, platform: process.platform });
+    const disabledMcpServers = await readCodexMcpServerNames(this.codexHomeDir);
+    const plan = buildCodexExecArgs(ctx, {
+      binaryPath,
+      platform: process.platform,
+      isolateConfig: true,
+      disabledMcpServers,
+    });
     const requested = ctx.sessionId?.trim() || undefined;
     let phase: Phase = 'running';
     let settled = false;

@@ -430,3 +430,26 @@ test('two-phase idle drain: authenticated RPC arriving during Phase 1 drain latc
     await rig.dispose();
   }
 });
+
+test('ResilientDaemonClient reconnects once on UNAUTHORIZED when daemon rotates token on same port', async () => {
+  const rig = createRig();
+  try {
+    const first = await rig.start({});
+    const port = first.info.port;
+    const client = await ensureDaemonRunning({
+      homeDir: first.homePaths.homeDir,
+    });
+    assert.equal((await client.appGetConfig()).config.config_version >= 1, true);
+
+    await first.shutdown();
+    const restarted = await rig.start({ preferredPort: port });
+    assert.equal(restarted.info.port, port);
+    assert.notEqual(restarted.token, first.token);
+
+    // Client holds stale token from `first`, receives 401 UNAUTHORIZED, refreshes token, and succeeds:
+    const recovered = await client.appGetConfig();
+    assert.equal(typeof recovered.config.config_version, 'number');
+  } finally {
+    await rig.dispose();
+  }
+});

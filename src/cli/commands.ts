@@ -509,6 +509,7 @@ async function runConfigCommand(
 ): Promise<number> {
   let homeDir: string | undefined;
   let clearFlag = false;
+  let verifySandboxFlag = false;
   let helpFlag = false;
   const positional: string[] = [];
 
@@ -520,6 +521,10 @@ async function runConfigCommand(
     }
     if (token === '--clear') {
       clearFlag = true;
+      continue;
+    }
+    if (token === '--verify-sandbox') {
+      verifySandboxFlag = true;
       continue;
     }
     if (token === '--home' || token.startsWith('--home=')) {
@@ -544,7 +549,7 @@ async function runConfigCommand(
   const usage = [
     `Usage / 用法:`,
     `  ${CLI_NAME} config show [--home=<dir>]`,
-    `  ${CLI_NAME} config probe [--home=<dir>]`,
+    `  ${CLI_NAME} config probe [--verify-sandbox] [--home=<dir>]`,
     `  ${CLI_NAME} config set-bin <dsh|codex> <absPath|--clear> [--home=<dir>]`,
   ].join('\n');
 
@@ -579,7 +584,10 @@ async function runConfigCommand(
       return 1;
     }
     const config = await store.load();
-    const drivers = createDefaultEngineDrivers({ homeDir: homePaths.homeDir });
+    const drivers = createDefaultEngineDrivers({
+      homeDir: homePaths.homeDir,
+      runCodexConformanceOnProbe: verifySandboxFlag,
+    });
     const [dshProbe, codexProbe] = await Promise.all([
       drivers.dsh.probe({ forceRefresh: true, binOverride: config.engines_bin.dsh }),
       drivers.codex.probe({ forceRefresh: true, binOverride: config.engines_bin.codex }),

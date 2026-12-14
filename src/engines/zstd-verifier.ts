@@ -129,6 +129,13 @@ function isToolLabel(name: string): boolean {
   return name.includes('tool_call') || name.includes('tool_use') || name.includes('function_call');
 }
 
+function assistantText(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) return undefined;
+  const chunks = value.flatMap((part) => isEntry(part) && label(part.type) === 'text' && typeof part.text === 'string' ? [part.text] : []);
+  return chunks.length ? chunks.join('') : undefined;
+}
+
 function toolCalls(entry: Entry, message: Entry | undefined, tags: string[]): number {
   const content = message?.content ?? entry.content;
   let parts = 0;
@@ -246,7 +253,8 @@ class DshJsonl {
       tags.includes('assistant_message')
     ) {
       const content = message?.content ?? entry.content ?? entry.text;
-      if (typeof content === 'string') this.finalAnswer = content;
+      const text = assistantText(content);
+      if (text !== undefined) this.finalAnswer = text;
     }
   }
 }

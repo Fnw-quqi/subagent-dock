@@ -11,6 +11,7 @@ import {
   DetailInputSchema,
   DispatchInputSchema,
   InternalDispatchRequestSchema,
+  InternalTasksSchema,
   InternalWaitRequestSchema,
   ListModelsInputSchema,
   NonEmptyStringSchema,
@@ -111,6 +112,28 @@ describe('PRD §3.1 / §4.3 / §7 Gate 5 public-vs-internal trust boundary', () 
 });
 
 describe('PRD §3.1 batch and scalar boundaries', () => {
+  it('requires exactly one inline prompt or absolute prompt_file without wrapping task object schemas', () => {
+    const fileTask = makeTask({ prompt: undefined, prompt_file: '/repo/prompt.md' });
+    const noPrompt = makeTask({ prompt: undefined });
+    const bothPrompts = makeTask({ prompt_file: '/repo/prompt.md' });
+    assert.equal(Object.hasOwn(PublicDispatchTaskInputSchema.shape, 'prompt'), true);
+    assert.equal(Object.hasOwn(PublicDispatchTaskInputSchema.shape, 'prompt_file'), true);
+    assert.equal(PublicTasksSchema.safeParse([fileTask]).success, true);
+    assert.equal(PublicTasksSchema.safeParse([noPrompt]).success, false);
+    assert.equal(PublicTasksSchema.safeParse([bothPrompts]).success, false);
+    assert.equal(InternalTasksSchema.safeParse([fileTask]).success, true);
+    assert.equal(InternalTasksSchema.safeParse([noPrompt]).success, false);
+    assert.equal(InternalTasksSchema.safeParse([bothPrompts]).success, false);
+  });
+
+  it('admits task stream timeout bounds and the explicit non-whitelisted opt-in', () => {
+    assert.equal(PublicDispatchTaskInputSchema.safeParse(makeTask({ stream_idle_timeout_sec: 1 })).success, true);
+    assert.equal(PublicDispatchTaskInputSchema.safeParse(makeTask({ stream_idle_timeout_sec: 3600 })).success, true);
+    assert.equal(PublicDispatchTaskInputSchema.safeParse(makeTask({ stream_idle_timeout_sec: 3601 })).success, false);
+    assert.equal(PublicDispatchTaskInputSchema.safeParse(makeTask({ allow_non_whitelisted: true })).success, true);
+    assert.equal(PublicDispatchTaskInputSchema.safeParse(makeTask({ allow_non_whitelisted: 'yes' })).success, false);
+  });
+
   it('accepts task batches from 1 through 12 and rejects empty or oversized batches', () => {
     const tasks = Array.from({ length: 13 }, (_, index) => makeTask({
       idempotency_key: `key-${index}`,

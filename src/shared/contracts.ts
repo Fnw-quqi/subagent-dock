@@ -286,6 +286,7 @@ export interface DiscoveredModelDescriptor {
 
 export interface EngineModelCatalog {
   readonly models: readonly DiscoveredModelDescriptor[];
+  readonly non_allowlisted_models?: readonly DiscoveredModelDescriptor[];
   readonly non_allowlisted_summary: readonly string[];
 }
 

@@ -317,7 +317,7 @@ export class ResilientDaemonClient implements IDaemonRpcClient {
       return await operation(this.client);
     } catch (error) {
       if (signal?.aborted) throw abortReason(signal);
-      if (!(error instanceof SadockError) || error.code !== 'DAEMON_UNAVAILABLE') throw error;
+      if (!(error instanceof SadockError) || (error.code !== 'DAEMON_UNAVAILABLE' && error.code !== 'UNAUTHORIZED')) throw error;
       const replacement = await this.reconnectOnce();
       if (signal?.aborted) throw abortReason(signal);
       return operation(replacement);

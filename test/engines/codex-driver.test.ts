@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { EngineAttemptContext, SadockErrorCode } from '../../src/shared/index.js';
 import type { IProcessRunner, ManagedProcessExit, ManagedProcessSpec } from '../../src/engines/contracts.js';
-import { CodexSandboxConformanceProber } from '../../src/engines/codex-conformance.js';
+import {
+  buildCodexProbeArgs, CodexSandboxConformanceProber, codexConformanceCacheKey, parseCodexMcpServerNames,
+} from '../../src/engines/codex-conformance.js';
+import { compareSemver, normalizeEngineVersion, selectHighestSemver } from '../../src/engines/binary-discovery.js';
 import {
   buildCodexExecArgs, classifyCodexError, CodexExecDriver, type ClassifyCodexErrorInput,
 } from '../../src/engines/codex-driver.js';
@@ -20,6 +23,10 @@ const ctx: EngineAttemptContext = {
 
 function guards(mode: string) {
   return ['--sandbox', mode, '-c', `sandbox_mode="${mode}"`, '-c', 'approval_policy="never"'];
+}
+
+function isolatedGuards(mode: string) {
+  return [...guards(mode), '-c', 'notify=[]', '-c', 'mcp_servers={}'];
 }
 
 for (const permissionMode of ['read-only', 'workspace-write', 'danger-full-access'] as const) {
@@ -157,7 +164,7 @@ test('Gate 3: first turn and resume establish Tier 1; only the exact disk cache 
   assert.equal(calls[0]?.cwd, calls[1]?.cwd);
   for (const [i, spec] of calls.entries()) {
     assert.equal(spec.command, request.resolvedBin);
-    assert.deepEqual(spec.args, ['exec', '--json', ...guards('read-only'), '--skip-git-repo-check',
+    assert.deepEqual(spec.args, ['exec', '--json', ...isolatedGuards('read-only'), '--skip-git-repo-check',
       ...(i === 0 ? [] : ['resume', session]), '-']);
     assert.ok(spec.stdinText?.includes(`probe${i + 1}.txt`));
   }
@@ -202,6 +209,154 @@ test('auto uses stdin for long or multiline prompts even without a Windows shim'
   }
 });
 
+test('Codex isolation overrides precede resume and preserve default pure argv plans', () => {
+  const plain = buildCodexExecArgs({ ...ctx, sessionId: session });
+  assert.deepEqual(plain.args, ['exec', ...guards('read-only'), '--json', '--model', ctx.model, 'resume', session, ctx.prompt]);
+  const isolated = buildCodexExecArgs({ ...ctx, sessionId: session }, { isolateConfig: true });
+  assert.deepEqual(isolated.args, [
+    'exec', ...isolatedGuards('read-only'), '--json', '--model', ctx.model, 'resume', session, ctx.prompt,
+  ]);
+  assert.ok(isolated.args.indexOf('mcp_servers={}') < isolated.args.indexOf('resume'));
+  const probeArgs = buildCodexProbeArgs(session);
+  assert.ok(probeArgs.includes('notify=[]'));
+  assert.ok(probeArgs.includes('mcp_servers={}'));
+  assert.ok(probeArgs.indexOf('mcp_servers={}') < probeArgs.indexOf('resume'));
+});
+
+test('Codex CLI banner normalization returns a semantic version', () => {
+  assert.equal(normalizeEngineVersion('codex', 'codex-cli 0.177.4\n'), '0.177.4');
+  assert.equal(normalizeEngineVersion('codex', 'codex-cli v0.177.4 (arm64)'), '0.177.4');
+  assert.equal(normalizeEngineVersion('dsh', 'dsh 0.3.0-rc.1'), 'dsh 0.3.0-rc.1');
+});
+
+test('macOS DSH preference picks the higher semver regardless of PATH/App Bundle order', () => {
+  const pathCandidate = { source: 'path', resolved_bin: '/nvm/dsh', version: 'dsh 0.2.2-rc.5' };
+  const bundledCandidate = {
+    source: 'bundle',
+    resolved_bin: '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
+    version: 'dsh 0.3.0-rc.1',
+  };
+  assert.equal(selectHighestSemver([pathCandidate, bundledCandidate]), bundledCandidate);
+  assert.equal(selectHighestSemver([bundledCandidate, pathCandidate]), bundledCandidate);
+  assert.equal(selectHighestSemver([pathCandidate, { ...bundledCandidate, version: undefined }]), pathCandidate);
+  assert.equal(compareSemver('0.3.0-rc.1', '0.2.2-rc.5'), 1);
+  assert.equal(compareSemver('0.2.2', '0.2.2-rc.5'), 1);
+});
+
+test('Codex models_cache discovers list and hidden entries with inherited probe tier', async (t) => {
+  const root = await realpath(tmpdir());
+  const dir = await mkdtemp(join(root, 'sadock-codex-models-'));
+  t.after(async () => {
+    assert.equal(await realpath(dir), dir);
+    await rm(dir, { recursive: true, force: true });
+  });
+  const codexHomeDir = join(dir, 'codex-home');
+  await mkdir(codexHomeDir, { recursive: true });
+  await writeFile(join(codexHomeDir, 'models_cache.json'), JSON.stringify({ models: [
+    {
+      slug: 'listed-model', display_name: 'Listed Model', visibility: 'list',
+      supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }],
+    },
+    {
+      slug: 'hidden-model', display_name: 'Hidden Model', visibility: 'hide',
+      supported_reasoning_levels: [{ effort: 'high' }, { effort: 'xhigh' }],
+    },
+    { slug: 'unclassified-model', visibility: 'experimental' },
+  ] }));
+  const binary = join(dir, 'codex');
+  const cacheFilePath = join(dir, 'engine-probes.json');
+  const binaryInfo = {
+    engine: 'codex' as const, available: true, source: 'path' as const, readonly_tier: 3 as const,
+    resolved_bin: binary, version: '0.177.4', binary_mtime_ms: 300,
+  };
+  const key = codexConformanceCacheKey(binary, binaryInfo.version, binaryInfo.binary_mtime_ms);
+  await writeFile(cacheFilePath, JSON.stringify({ version: 2, entries: { [key]: { readonlyTier: 1 } } }));
+  const processRunner: IProcessRunner = {
+    async spawn() { throw new Error('unexpected streaming process'); },
+    async runBuffered() { throw new Error('unexpected conformance process'); },
+  };
+  const driver = new CodexExecDriver({
+    binaryDiscovery: { async discover() { return binaryInfo; } },
+    processRunner,
+    codexHomeDir,
+    conformanceProber: new CodexSandboxConformanceProber({ processRunner, cacheFilePath }),
+  });
+  const catalog = await driver.listModels();
+  assert.deepEqual(catalog.models.map((model) => ({ model: model.model, channel: model.channel, effort: model.max_effort, tier: model.readonly_tier })), [
+    { model: 'listed-model', channel: 'codex/listed-model', effort: 'max', tier: 1 },
+  ]);
+  const hidden = (catalog as typeof catalog & { non_allowlisted_models: readonly { model: string; channel: string }[] })
+    .non_allowlisted_models;
+  assert.deepEqual(hidden.map(({ model, channel }) => ({ model, channel })), [
+    { model: 'hidden-model', channel: 'codex/hidden-model' },
+  ]);
+  assert.ok(catalog.non_allowlisted_summary.includes('codex/hidden-model: not allowlisted'));
+});
+
+test('Codex config.toml default model is discovered without models_cache.json', async (t) => {
+  const root = await realpath(tmpdir());
+  const dir = await mkdtemp(join(root, 'sadock-codex-default-model-'));
+  t.after(async () => {
+    assert.equal(await realpath(dir), dir);
+    await rm(dir, { recursive: true, force: true });
+  });
+  const codexHomeDir = join(dir, 'codex-home');
+  await mkdir(codexHomeDir, { recursive: true });
+  await writeFile(join(codexHomeDir, 'config.toml'), 'model = "configured-default"\n');
+  const processRunner: IProcessRunner = {
+    async spawn() { throw new Error('unexpected streaming process'); },
+    async runBuffered() { throw new Error('unexpected conformance process'); },
+  };
+  const driver = new CodexExecDriver({
+    binaryDiscovery: { async discover() {
+      return { engine: 'codex', available: true, source: 'path', readonly_tier: 3,
+        resolved_bin: join(dir, 'codex'), version: '0.177.4', binary_mtime_ms: 300 };
+    } },
+    processRunner,
+    codexHomeDir,
+    conformanceProber: new CodexSandboxConformanceProber({ processRunner, cacheFilePath: join(dir, 'engine-probes.json') }),
+  });
+  const catalog = await driver.listModels();
+  assert.equal(catalog.models.length, 1);
+  assert.deepEqual(catalog.models[0], {
+    engine: 'codex', model: 'configured-default', channel: 'codex/configured-default',
+    display_name: 'configured-default', max_effort: 'default', readonly_tier: 3,
+  });
+});
+
+test('Codex production probe returns a matching cache hit without starting probe rounds', async (t) => {
+  const root = await realpath(tmpdir());
+  const dir = await mkdtemp(join(root, 'sadock-codex-probe-cache-'));
+  t.after(async () => {
+    assert.equal(await realpath(dir), dir);
+    await rm(dir, { recursive: true, force: true });
+  });
+  const binary = join(dir, 'codex');
+  const version = '0.177.4';
+  const binaryMtimeMs = 7654;
+  const cacheFilePath = join(dir, 'engine-probes.json');
+  const key = codexConformanceCacheKey(binary, version, binaryMtimeMs);
+  await writeFile(cacheFilePath, JSON.stringify({ version: 2, entries: { [key]: { readonlyTier: 1 } } }));
+  let roundCount = 0;
+  const processRunner: IProcessRunner = {
+    async spawn() { throw new Error('unexpected streaming process'); },
+    async runBuffered() { roundCount += 1; throw new Error('cache miss unexpectedly started a round'); },
+  };
+  const driver = new CodexExecDriver({
+    binaryDiscovery: { async discover() {
+      return { engine: 'codex', available: true, source: 'path', readonly_tier: 3,
+        resolved_bin: binary, version, binary_mtime_ms: binaryMtimeMs };
+    } },
+    processRunner,
+    conformanceProber: new CodexSandboxConformanceProber({ processRunner, cacheFilePath }),
+    runConformanceOnProbe: true,
+  });
+  const probe = await driver.probe();
+  assert.equal(probe.readonly_tier, 1);
+  assert.equal(probe.available, true);
+  assert.equal(roundCount, 0);
+});
+
 test('Gate 3: absent or mismatched resume ids cannot produce or preserve a Tier 1 cache hit', async (t) => {
   for (const returned of [undefined, 'different']) {
     const { request, cacheFilePath } = await fixture(t);
@@ -224,4 +379,37 @@ test('Gate 3: absent or mismatched resume ids cannot produce or preserve a Tier 
     assert.equal(repeated.cached, false, 'inconclusive resume must never be cached');
     assert.equal(calls.length, 4);
   }
+});
+
+test('Codex lightweight isolation disables every configured MCP server before resume', async (t) => {
+  const root = await realpath(tmpdir());
+  const dir = await mkdtemp(join(root, 'sadock-codex-mcp-iso-'));
+  t.after(async () => {
+    assert.equal(await realpath(dir), dir);
+    await rm(dir, { recursive: true, force: true });
+  });
+  const toml = [
+    'model = "gpt-6.3-astra"',
+    '[mcp_servers.node_repl]',
+    'command = "/bin/node_repl"',
+    '[mcp_servers.subagent-dock]',
+    'command = "/bin/node"',
+    '[mcp_servers."dotted.srv"]',
+    'command = "/bin/dotted"',
+    '',
+  ].join('\n');
+  assert.deepEqual(parseCodexMcpServerNames(toml), ['dotted.srv', 'node_repl', 'subagent-dock']);
+
+  const plan = buildCodexExecArgs(
+    { ...ctx, sessionId: session },
+    { isolateConfig: true, disabledMcpServers: parseCodexMcpServerNames(toml) },
+  );
+  const resumeAt = plan.args.indexOf('resume');
+  assert.ok(resumeAt > 0);
+  const prefix = plan.args.slice(0, resumeAt);
+  assert.ok(prefix.includes('notify=[]'));
+  assert.ok(prefix.includes('mcp_servers.node_repl.enabled=false'));
+  assert.ok(prefix.includes('mcp_servers.subagent-dock.enabled=false'));
+  assert.ok(prefix.includes('mcp_servers."dotted.srv".enabled=false'));
+  assert.equal(prefix.includes('mcp_servers={}'), false);
 });

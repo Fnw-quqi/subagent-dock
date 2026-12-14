@@ -325,17 +325,26 @@ async function spawnAttempt(root: string, dump: string, streamIdleTimeoutMs: num
   return { args, dumpCalls, finish: async () => { await handle.stop(); await handle.result; } };
 }
 
-test('DshHeadlessDriver --patch: a matching idle value is skipped, a new one keeps the llm-pi-ai config', { timeout: 30_000 }, async () => {
+test('DshHeadlessDriver --patch: a matching idle value skips llm-pi-ai, a new one keeps the full llm-pi-ai config', { timeout: 30_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'sadock-m6-13-dsh-'));
   const patchFiles: string[] = [];
   try {
     const same = await spawnAttempt(root, dumpConfig('"off": "none"'), 600_000);
     assert.equal(same.dumpCalls, 1, 'the skip must come from the dumped config');
     assert.deepEqual(same.args.slice(0, 2), ['--profile', 'headless']);
-    assert.equal(same.args.includes('--patch'), false);
+    assert.equal(same.args[2], '--patch', '--patch stays before headless app flags');
+    const samePatchFile = same.args[3] ?? '';
+    assert.match(samePatchFile, /^.+sadock-dsh-patch-.+\.yaml$/);
+    patchFiles.push(samePatchFile);
+    assertMode(samePatchFile, 0o600);
+    const samePatch = parseYaml(readFileSync(samePatchFile, 'utf8'), { version: '1.2' }) as Plugin[];
+    assert.equal(samePatch.some((item) => item.id === 'llm-pi-ai'), false, 'matching idle value skips llm-pi-ai entry');
+    assert.equal(samePatch.some((item) => item.id === 'agent-default-model'), true);
     await same.finish();
+    assert.equal(existsSync(samePatchFile), false, 'the driver removes its temporary patch');
     for (const efforts of ['"off": "none"', 'off: none']) {
       const changed = await spawnAttempt(root, dumpConfig(efforts), 300_000);
+      assert.equal(changed.args[2], '--patch');
       const patchFile = changed.args[changed.args.indexOf('--patch') + 1] ?? '';
       assert.match(patchFile, /^.+sadock-dsh-patch-.+\.yaml$/);
       patchFiles.push(patchFile);
@@ -343,11 +352,13 @@ test('DshHeadlessDriver --patch: a matching idle value is skipped, a new one kee
       const text = readFileSync(patchFile, 'utf8');
       const target = (parseYaml(dumpConfig(efforts), { version: '1.2' }) as Plugin[]).find((item) => item.id === 'llm-pi-ai');
       const patch = parseYaml(text, { version: '1.2' }) as Plugin[];
+      const llmPatch = patch.find((item) => item.id === 'llm-pi-ai');
       assert.ok(target !== undefined);
-      assert.deepEqual(patch.map((item) => item.id), ['llm-pi-ai'], 'only the target plugin is patched');
-      assert.deepEqual(patch[0]?.config['models'], target.config['models']);
-      assert.deepEqual(patch[0]?.config['reasoningEfforts'], { off: 'none', max: 'max' }, 'off stays a string key');
-      assert.deepEqual(patch[0]?.config, { ...target.config, streamIdleTimeoutMs: 300_000 });
+      assert.ok(llmPatch !== undefined, 'changed idle value injects llm-pi-ai entry');
+      assert.equal(patch.some((item) => item.id === 'agent-default-model'), true);
+      assert.deepEqual(llmPatch.config['models'], target.config['models']);
+      assert.deepEqual(llmPatch.config['reasoningEfforts'], { off: 'none', max: 'max' }, 'off stays a string key');
+      assert.deepEqual(llmPatch.config, { ...target.config, streamIdleTimeoutMs: 300_000 });
       assert.doesNotMatch(text, /^\s*false:/m);
       await changed.finish();
       assert.equal(existsSync(patchFile), false, 'the driver removes its temporary patch');

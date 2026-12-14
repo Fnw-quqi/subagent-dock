@@ -9,25 +9,36 @@ import type {
 } from '../shared/index.js';
 import { clearTimeout, setTimeout } from 'node:timers';
 
-/** Selects an exact channel rule first, then the longest suffix-wildcard prefix. */
+/** Resolves the exact/wildcard rule and its shared capacity/failure bucket key. */
+export function matchChannelRuleEntry(
+  channel: string,
+  rules: Readonly<Record<string, ChannelRule>>,
+): { key: string; rule: ChannelRule } | undefined {
+  const exact = rules[channel];
+  if (exact !== undefined) return { key: channel, rule: exact };
+
+  let bestPrefixLength = -1;
+  let best: { key: string; rule: ChannelRule } | undefined;
+  for (const [pattern, rule] of Object.entries(rules)) {
+    if (!pattern.endsWith('*') || pattern.indexOf('*') !== pattern.length - 1) continue;
+    const prefix = pattern.slice(0, -1);
+    // A slash-terminated pattern names a path segment suffix: `fragile-relay/*`
+    // therefore also matches `provider-responses/fragile-relay/grok-4.7`.
+    const matches = channel.startsWith(prefix) || (prefix.endsWith('/') && channel.includes(`/${prefix}`));
+    if (prefix.length > bestPrefixLength && matches) {
+      bestPrefixLength = prefix.length;
+      best = { key: pattern, rule };
+    }
+  }
+  return best;
+}
+
+/** Selects an exact channel rule first, then the longest wildcard prefix. */
 export function matchChannelRule(
   channel: string,
   rules: Readonly<Record<string, ChannelRule>>,
 ): ChannelRule | undefined {
-  const exact = rules[channel];
-  if (exact !== undefined) return exact;
-
-  let bestPrefixLength = -1;
-  let bestRule: ChannelRule | undefined;
-  for (const [pattern, rule] of Object.entries(rules)) {
-    if (!pattern.endsWith('*') || pattern.indexOf('*') !== pattern.length - 1) continue;
-    const prefix = pattern.slice(0, -1);
-    if (prefix.length > bestPrefixLength && channel.startsWith(prefix)) {
-      bestPrefixLength = prefix.length;
-      bestRule = rule;
-    }
-  }
-  return bestRule;
+  return matchChannelRuleEntry(channel, rules)?.rule;
 }
 
 /** Wall-clock implementation used by production code; injectable clocks remain deterministic in tests. */
@@ -71,6 +82,10 @@ export class TwoLevelSlotScheduler implements ISlotScheduler {
 
   resolveChannelCap(channel: string): number {
     return matchChannelRule(channel, this.channelRules)?.max_concurrent ?? this.globalMaxConcurrent;
+  }
+
+  private bucketKey(channel: string): string {
+    return matchChannelRuleEntry(channel, this.channelRules)?.key ?? channel;
   }
 
   enqueue(jobId: string, channel: string): void {
@@ -179,8 +194,9 @@ export class TwoLevelSlotScheduler implements ISlotScheduler {
 
   private countActiveOnChannel(channel: string): number {
     let count = 0;
+    const bucket = this.bucketKey(channel);
     for (const activeChannel of this.active.values()) {
-      if (activeChannel === channel) count += 1;
+      if (this.bucketKey(activeChannel) === bucket) count += 1;
     }
     return count;
   }

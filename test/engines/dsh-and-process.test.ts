@@ -2,11 +2,12 @@
 /** M3 Wave 2 red-team station #6: binary discovery, process-tree cleanup, DSH headless protocol. */
 import assert from 'node:assert/strict';
 import { constants as fsConstants } from 'node:fs';
-import { access, chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { constants as zlibConstants, zstdCompressSync } from 'node:zlib';
+import { parse as parseYaml } from 'yaml';
 import {
   canEnterBackoffR,
   createSadockOrchestrator,
@@ -15,11 +16,13 @@ import {
   YamlConfigStore,
   buildDshHeadlessArgs,
   classifyDshError,
+  createDshStreamState,
   CrossPlatformProcessRunner,
   DefaultBinaryDiscovery,
   DshHeadlessDriver,
   DshZstdArchiveVerifier,
   parseDshDumpConfig,
+  parseDshJsonLine,
   type DiscoveredBinaryInfo,
   type EngineAttemptContext,
   type IConfigStore,
@@ -174,7 +177,7 @@ test('DefaultBinaryDiscovery: DSH_BIN/CODEX_BIN beat binOverride, PATH, bundle, 
     env: { PATH: pathDir, DSH_BIN: envDsh, CODEX_BIN: envCodex },
   });
   assert.equal(codexHit.source, 'env');
-  assert.equal(codexHit.version, 'env-codex 0.9.1');
+  assert.equal(codexHit.version, '0.9.1');
   assert.equal(codexHit.binary_mtime_ms, (await stat(envCodex)).mtimeMs);
 
   const overrideHit = await discovery.discover('dsh', {
@@ -473,38 +476,113 @@ plugins:
     ['deepseek', 'deepseek-reasoner', 'DeepSeek Reasoner'],
   ]);
   assert.deepEqual(catalog.non_allowlisted_summary, []);
+  assert.deepEqual(catalog.non_allowlisted_models, []);
 });
 
-test('buildDshHeadlessArgs injects the headless guard and rejects flag injection', () => {
+test('Cordis catalog ignores unrelated plugin settings and mirrors desktop allowedModels exactly', () => {
+  const headless = `
+- id: agent-default-model
+  config: { provider: provider-a, model: provider-a }
+- id: web-search-deepseek
+  config: { provider: provider-responses, model: provider-responses }
+- id: llm-pi-ai
+  config:
+    providers:
+      provider-responses:
+        models:
+          - id: provider-responses
+            name: Provider Responses
+          - id: responses-extra
+      provider-a:
+        models:
+          - id: provider-a
+          - id: provider-a-chat
+`;
+  const desktop = `
+- id: subagent-model-selection-settings
+  config:
+    allowedModels:
+      - { provider: provider-a, model: provider-a-chat }
+`;
+  const catalog = parseDshDumpConfig(headless, desktop);
+  assert.deepEqual(catalog.models.map((item) => item.channel), ['provider-a/provider-a-chat']);
+  assert.deepEqual(catalog.non_allowlisted_models.map((item) => [item.channel, item.display_name]), [
+    ['provider-responses/provider-responses', 'Provider Responses'],
+    ['provider-responses/responses-extra', 'responses-extra'],
+    ['provider-a/provider-a', 'provider-a'],
+  ]);
+  assert.deepEqual(catalog.non_allowlisted_summary, [
+    'provider-responses/provider-responses: not allowlisted',
+    'provider-responses/responses-extra: not allowlisted',
+    'provider-a/provider-a: not allowlisted',
+  ]);
+});
+
+test('parseDshJsonLine accumulates real DSH stream deltas, step usage and final failures', () => {
+  const state = createDshStreamState();
+  parseDshJsonLine(state, JSON.stringify({ type: 'session', sessionId: 'real-session-1' }));
+  parseDshJsonLine(state, JSON.stringify({ type: 'status', phase: 'turn_start' }));
+  parseDshJsonLine(state, JSON.stringify({ type: 'text', delta: 'first ' }));
+  parseDshJsonLine(state, JSON.stringify({ type: 'text', delta: 'second' }));
+  parseDshJsonLine(state, JSON.stringify({ type: 'status', phase: 'step_end', usage: { inputTokens: 7, outputTokens: 3, totalTokens: 10 } }));
+  parseDshJsonLine(state, JSON.stringify({ type: 'status', phase: 'step_end', usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } }));
+  parseDshJsonLine(state, JSON.stringify({ type: 'status', phase: 'turn_end', reason: { kind: 'completed' } }));
+  parseDshJsonLine(state, JSON.stringify({ type: 'final', text: 'final answer', reason: { kind: 'completed' } }));
+  assert.equal(state.session_id, 'real-session-1');
+  assert.equal(state.draft_answer, 'first second', 'stream deltas are joined without injecting newlines');
+  assert.equal(state.final_answer, 'final answer');
+  assert.deepEqual(state.usage, { input_tokens: 12, output_tokens: 5, total_tokens: 17 });
+  assert.equal(state.final_reason, 'completed');
+  assert.equal(state.stream_complete, true);
+  assert.equal(state.progress_made, true);
+
+  const idField = createDshStreamState();
+  parseDshJsonLine(idField, JSON.stringify({ type: 'session', id: 'legacy-session-id' }));
+  assert.equal(idField.session_id, 'legacy-session-id');
+  parseDshJsonLine(idField, JSON.stringify({ type: 'session', id: '../invalid-session' }));
+  assert.equal(idField.session_id, 'legacy-session-id', 'invalid session IDs are ignored');
+
+  const failed = createDshStreamState();
+  parseDshJsonLine(failed, JSON.stringify({ type: 'final', text: 'discarded', reason: { kind: 'error', error: { code: 'UNKNOWN', message: 'provider failed' } } }));
+  assert.equal(failed.error_code, 'UNKNOWN');
+  assert.match(failed.error_text ?? '', /provider failed/);
+  assert.equal(failed.final_answer, undefined);
+
+  const failedTurn = createDshStreamState();
+  parseDshJsonLine(failedTurn, JSON.stringify({ type: 'status', phase: 'turn_end', reason: { kind: 'error', error: { code: 'TOOL_ERROR', message: 'tool failure' } } }));
+  assert.equal(failedTurn.error_code, 'TOOL_ERROR');
+  assert.match(failedTurn.error_text ?? '', /tool failure/);
+  assert.equal(failedTurn.stream_complete, true);
+  assert.equal(failedTurn.progress_made, false);
+
+  const beforeTurn = createDshStreamState();
+  parseDshJsonLine(beforeTurn, JSON.stringify({ type: 'error', message: "unknown option '--provider'" }));
+  assert.equal(beforeTurn.error_text, "unknown option '--provider'");
+  assert.equal(beforeTurn.progress_made, false, 'an early CLI error is not execution progress');
+  assert.equal(beforeTurn.stream_complete, false);
+});
+
+test('buildDshHeadlessArgs uses patch, session-id and stdin prompt without unsupported flags', () => {
   assert.deepEqual(buildDshHeadlessArgs({
-    permissionMode: 'read-only', provider: 'deepseek', model: 'deepseek-v4', reasoningEffort: 'xhigh', sessionId: 'sess/1',
+    permissionMode: 'read-only', provider: 'deepseek', model: 'deepseek-v4', reasoningEffort: 'xhigh', sessionId: 'sess-1',
   }, '/tmp/idle.yaml'), [
-    '--profile', 'headless', '--json', '--permission-mode', 'read-only', '--approval-policy', 'never',
-    '--provider', 'deepseek', '--model', 'deepseek-v4', '--reasoning-effort', 'xhigh', '--resume', 'sess/1',
-    '--patch', '/tmp/idle.yaml',
+    '--profile', 'headless', '--patch', '/tmp/idle.yaml', '--json', '--permission-mode', 'read-only', '--approval-policy', 'never',
+    '--session-id', 'sess-1', '-',
   ]);
   for (const permissionMode of ['read-only', 'workspace-write', 'danger-full-access'] as const) {
     const args = buildDshHeadlessArgs({ permissionMode, model: 'm' });
-    assert.deepEqual(args.slice(0, 7), ['--profile', 'headless', '--json', '--permission-mode', permissionMode, '--approval-policy', 'never']);
+    assert.deepEqual(args, ['--profile', 'headless', '--json', '--permission-mode', permissionMode, '--approval-policy', 'never', '-']);
   }
   assert.deepEqual(buildDshHeadlessArgs({ permissionMode: 'workspace-write', model: '' }), [
-    '--profile', 'headless', '--json', '--permission-mode', 'workspace-write', '--approval-policy', 'never',
+    '--profile', 'headless', '--json', '--permission-mode', 'workspace-write', '--approval-policy', 'never', '-',
   ]);
-  const attacks: Array<[string, Record<string, string>]> = [
-    ['--provider', { provider: '--evil' }],
-    ['--model', { model: '--model' }],
-    ['--reasoning-effort', { reasoningEffort: '-high' }],
-    ['--resume', { sessionId: '--resume' }],
-  ];
-  for (const [flag, patch] of attacks) {
-    assert.throws(
-      () => buildDshHeadlessArgs({ permissionMode: 'read-only', model: 'm', ...patch }),
-      (error: unknown) => error instanceof SadockError && error.code === 'INVALID_ARGUMENT' && error.message.includes(flag),
-    );
-  }
   assert.throws(
     () => buildDshHeadlessArgs({ permissionMode: 'read-only', model: 'm' }, '--patch'),
     (error: unknown) => error instanceof SadockError && error.code === 'INVALID_ARGUMENT',
+  );
+  assert.throws(
+    () => buildDshHeadlessArgs({ permissionMode: 'read-only', model: 'm', sessionId: '../escape' }),
+    (error: unknown) => error instanceof SadockError && error.code === 'INVALID_ARGUMENT' && error.message.includes('--session-id'),
   );
   assert.throws(
     () => buildDshHeadlessArgs({ permissionMode: '--danger' as 'read-only', model: 'm' }),
@@ -540,7 +618,24 @@ test('classifyDshError separates 429 quota from rate limit, and thinking exhaust
   assert.ok(classifyDshError('HTTP 503 overload retries exhausted', 1, false).overload_exhausted_reason);
   assert.equal(classifyDshError('no idea', 7, false).code, 'SERVER');
   assert.equal(classifyDshError('no idea', 0, false).code, 'EMPTY_RESPONSE');
+  for (const message of ["unknown option '--provider'", 'unrecognized argument: --resume', 'unexpected argument --x']) {
+    assert.equal(classifyDshError(message, 1, false).code, 'INVALID_REQUEST', message);
+  }
+  for (const message of ['balance exhausted', '账户余额不足', '超出额度']) assert.equal(classifyDshError(message, 1, false).code, 'QUOTA');
+  assert.equal(classifyDshError('stream idle timeout', 1, false).code, 'JOB_TIMEOUT');
 });
+
+const FIXTURE_DSH_CONFIG = `- id: llm-pi-ai
+  config:
+    providers:
+      deepseek:
+        streamIdleTimeoutMs: 600000
+        models:
+          - id: rt-dsh
+            name: RT
+          - id: other-dsh
+            name: Other
+`;
 
 async function fixtureScript(dir: string): Promise<string> {
   const script = join(dir, 'fake-dsh.js');
@@ -548,7 +643,7 @@ async function fixtureScript(dir: string): Promise<string> {
 const args = process.argv.slice(2);
 if (args.includes('--version')) { process.stdout.write('fixture-dsh 1.0.0\\n'); process.exit(0); }
 if (args.includes('--dump-config')) {
-  process.stdout.write('whitelist:\\n  deepseek/rt-dsh:\\n    display_name: RT\\n');
+  process.stdout.write(${JSON.stringify(FIXTURE_DSH_CONFIG)});
   process.exit(0);
 }
 let stdin = '';
@@ -565,6 +660,16 @@ process.stdin.on('end', () => {
   if (stdin.includes('MODE=rate')) {
     process.stderr.write('HTTP 429 too many requests\\n');
     process.exit(1);
+  }
+  if (stdin.includes('MODE=unknown-option')) {
+    process.stdout.write(JSON.stringify({ type: 'error', message: "unknown option '--provider'" }) + '\\n');
+    process.exit(1);
+  }
+  if (stdin.includes('MODE=nested-session')) {
+    process.stdout.write(JSON.stringify({ type: 'session', sessionId: 'sid-ok' }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'text', delta: 'nested ' }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'final', text: 'nested answer', reason: { kind: 'completed' } }) + '\\n');
+    process.exit(0);
   }
   process.stdout.write(JSON.stringify({ type: 'turn_completed', final_answer: 'ok', streamComplete: true }) + '\\n');
   process.exit(0);
@@ -594,7 +699,7 @@ test('streamIdleTimeoutMs patch is removed after success, spawn failure, and tim
   };
 
   const boom = new DshHeadlessDriver(discoveryFor(script), {
-    async runBuffered() { throw new Error('unexpected dump'); },
+    async runBuffered() { return { ...baseExit(), stdout: FIXTURE_DSH_CONFIG, stderr: '', exitCode: 0 }; },
     async spawn(spec) {
       remember(spec);
       const patch = argValue(spec.args, '--patch');
@@ -602,7 +707,19 @@ test('streamIdleTimeoutMs patch is removed after success, spawn failure, and tim
       assert.equal(await exists(patch ?? ''), true);
       const patchText = await readFile(patch ?? '', 'utf8');
       assert.match(patchText, /- id: llm-pi-ai/);
-      assert.match(patchText, /providers:\n\s+"deepseek":\n\s+streamIdleTimeoutMs: 1500/);
+      assert.match(patchText, /providers:\n\s+deepseek:\n\s+streamIdleTimeoutMs: 1500/);
+      const patchEntries = parseYaml(patchText) as Array<{ id: string; config?: Record<string, unknown>; disabled?: boolean }>;
+      assert.deepEqual(patchEntries[0], { id: 'agent-default-model', config: { provider: 'deepseek', model: 'rt-dsh' } });
+      assert.deepEqual(patchEntries.slice(-5).map((entry) => [entry.id, entry.disabled]), [
+        ['tool-subagent', true], ['tool-subagent-fork', true], ['tool-subagent-control', true],
+        ['tool-workflow', true], ['user-questions', true],
+      ]);
+      const idle = patchEntries.find((entry) => entry.id === 'llm-pi-ai')?.config;
+      const original = parseYaml(FIXTURE_DSH_CONFIG)[0]?.config as Record<string, unknown>;
+      const idleProviders = idle?.providers as Record<string, Record<string, unknown>>;
+      const originalProviders = original.providers as Record<string, Record<string, unknown>>;
+      assert.deepEqual(idleProviders.deepseek?.models, originalProviders.deepseek?.models);
+      assert.equal(idleProviders.deepseek?.streamIdleTimeoutMs, 1500);
       assert.equal(((await stat(patch ?? '')).mode & 0o777), 0o600);
       throw new Error('spawn exploded');
     },
@@ -616,21 +733,25 @@ test('streamIdleTimeoutMs patch is removed after success, spawn failure, and tim
 
   const runner = new RecordingRunner();
   const driver = new DshHeadlessDriver(discoveryFor(script), runner, new DshZstdArchiveVerifier());
-  const ok = await driver.spawnAttempt(attemptCtx(dir, { streamIdleTimeoutMs: 2_500, prompt: 'MODE=ok' }));
+  const ok = await driver.spawnAttempt(attemptCtx(dir, { provider: 'deepseek', streamIdleTimeoutMs: 2_500, prompt: 'MODE=ok' }));
   box.pid(ok.fingerprint.pid);
   const okSpec = runner.launched.at(-1);
   assert.ok(okSpec);
-  assert.deepEqual(okSpec.args.slice(0, 7), ['--profile', 'headless', '--json', '--permission-mode', 'workspace-write', '--approval-policy', 'never']);
+  assert.deepEqual(okSpec.args.slice(0, 3), ['--profile', 'headless', '--patch']);
+  assert.ok(okSpec.args.indexOf('--patch') < okSpec.args.indexOf('--json'));
+  assert.equal(okSpec.args.at(-1), '-');
   const okPatch = argValue(okSpec.args, '--patch');
   assert.equal(typeof okPatch, 'string');
   assert.match(await readFile(okPatch ?? '', 'utf8'), /streamIdleTimeoutMs: 2500/);
+  const okEntries = parseYaml(await readFile(okPatch ?? '', 'utf8')) as Array<{ id: string; config?: Record<string, unknown> }>;
+  assert.deepEqual(okEntries[0]?.config, { provider: 'deepseek', model: 'rt-dsh' });
   const okResult = await ok.result;
   assert.equal(okResult.ok, true);
   assert.equal(await exists(okPatch ?? ''), false);
 
   await mkdir(join(dir, 'hang'));
   const hung = await driver.spawnAttempt(attemptCtx(join(dir, 'hang'), {
-    streamIdleTimeoutMs: 1_250, timeoutMs: 200, prompt: 'MODE=hang',
+    provider: 'deepseek', streamIdleTimeoutMs: 1_250, timeoutMs: 200, prompt: 'MODE=hang',
   }));
   box.pid(hung.fingerprint.pid);
   const hangPatch = argValue(runner.launched.at(-1)?.args ?? [], '--patch');
@@ -641,6 +762,84 @@ test('streamIdleTimeoutMs patch is removed after success, spawn failure, and tim
   assert.equal(alive(hung.fingerprint.pid), false);
   assert.equal(await exists(hangPatch ?? ''), false);
   for (const patch of [okPatch, hangPatch]) assert.equal(await exists(patch ?? ''), false);
+});
+
+test('desktop allowedModels is read by listModels only when a DSH home is configured', async (t) => {
+  const box = workspace(t);
+  const dir = await box.dir();
+  const home = join(dir, 'dsh-home');
+  const desktopPath = join(home, 'profiles', 'desktop', 'cordis.patch.yml');
+  await mkdir(dirname(desktopPath), { recursive: true });
+  await writeFile(desktopPath, `- id: subagent-model-selection-settings
+  config:
+    allowedModels:
+      - { provider: deepseek, model: other-dsh }
+`);
+  const runner = {
+    async runBuffered() { return { ...baseExit(), stdout: FIXTURE_DSH_CONFIG, stderr: '', exitCode: 0 }; },
+    async spawn() { throw new Error('listModels must not spawn an attempt'); },
+  };
+  const withDesktopPolicy = new DshHeadlessDriver(discoveryFor('/fake/dsh'), runner, new DshZstdArchiveVerifier(), home);
+  const catalog = await withDesktopPolicy.listModels();
+  assert.deepEqual(catalog.models.map((item) => item.channel), ['deepseek/other-dsh']);
+  const nonAllowlisted = (catalog as typeof catalog & { readonly non_allowlisted_models?: readonly { channel: string }[] }).non_allowlisted_models;
+  assert.deepEqual(nonAllowlisted?.map((item) => item.channel), ['deepseek/rt-dsh']);
+  assert.deepEqual(catalog.non_allowlisted_summary, ['deepseek/rt-dsh: not allowlisted']);
+
+  const isolated = new DshHeadlessDriver(discoveryFor('/fake/dsh'), runner, new DshZstdArchiveVerifier());
+  assert.deepEqual((await isolated.listModels()).models.map((item) => item.channel), ['deepseek/rt-dsh', 'deepseek/other-dsh']);
+});
+
+test('CLI errors do not claim progress and encoded-cwd session archives fail closed on ambiguity', async (t) => {
+  const box = workspace(t);
+  const dir = await box.dir();
+  const script = await fixtureScript(dir);
+  const driver = new DshHeadlessDriver(discoveryFor(script), new CrossPlatformProcessRunner(), new DshZstdArchiveVerifier());
+  const rejected = await driver.spawnAttempt(attemptCtx(dir, { prompt: 'MODE=unknown-option' }));
+  box.pid(rejected.fingerprint.pid);
+  const rejectedResult = await rejected.result;
+  assert.equal(rejectedResult.ok, false);
+  assert.equal(rejectedResult.error_code, 'INVALID_REQUEST');
+  assert.equal(rejectedResult.progress_made, false);
+  assert.equal(rejectedResult.side_effect_evidence.kind, 'rejected_before_turn');
+
+  const home = join(dir, 'dsh-home');
+  const sessions = join(home, 'sessions');
+  const encodedCwd = Buffer.from(dir, 'utf8').toString('base64url');
+  const sessionDir = join(sessions, encodedCwd, 'sid-ok');
+  const archivePath = join(sessionDir, 'session.v4.jsonl.zstd');
+  await mkdir(sessionDir, { recursive: true });
+  await writeFile(archivePath, twoFrameArchive());
+  const symlinkDir = join(sessions, 'symlinked');
+  await mkdir(symlinkDir);
+  await symlink(sessionDir, join(symlinkDir, 'sid-ok'));
+
+  const homeDriver = new DshHeadlessDriver(discoveryFor(script), new CrossPlatformProcessRunner(), new DshZstdArchiveVerifier(), home);
+  const nested = await homeDriver.spawnAttempt(attemptCtx(dir, { prompt: 'MODE=nested-session' }));
+  box.pid(nested.fingerprint.pid);
+  const nestedResult = await nested.result;
+  assert.equal(nestedResult.ok, true);
+  assert.equal(nestedResult.session_id, 'sid-ok');
+  assert.equal(nestedResult.final_answer, 'nested answer');
+  assert.equal(nestedResult.side_effect_evidence.kind, 'archive_verified');
+
+  const legacyHome = join(dir, 'legacy-home');
+  const legacyArchive = join(legacyHome, 'sessions', 'sid-ok', 'session.v4.jsonl.zstd');
+  await mkdir(dirname(legacyArchive), { recursive: true });
+  await writeFile(legacyArchive, twoFrameArchive());
+  const legacyDriver = new DshHeadlessDriver(discoveryFor(script), new CrossPlatformProcessRunner(), new DshZstdArchiveVerifier(), legacyHome);
+  const legacy = await legacyDriver.spawnAttempt(attemptCtx(dir, { prompt: 'MODE=nested-session' }));
+  box.pid(legacy.fingerprint.pid);
+  assert.equal((await legacy.result).side_effect_evidence.kind, 'archive_verified', 'legacy sessions/<sid> layout remains supported');
+
+  const duplicate = join(sessions, 'another-encoded-cwd', 'sid-ok', 'session.v4.jsonl.zstd');
+  await mkdir(dirname(duplicate), { recursive: true });
+  await writeFile(duplicate, twoFrameArchive());
+  const ambiguous = await homeDriver.spawnAttempt(attemptCtx(dir, { prompt: 'MODE=nested-session' }));
+  box.pid(ambiguous.fingerprint.pid);
+  const ambiguousResult = await ambiguous.result;
+  assert.equal(ambiguousResult.ok, true);
+  assert.equal(ambiguousResult.side_effect_evidence.kind, 'stream_terminated', 'multiple real matches suppress archive adoption');
 });
 
 test('verified multi-frame archive admits a writable 429 into BackoffR; a truncated archive does not', async (t) => {
@@ -761,4 +960,49 @@ test('verified multi-frame archive admits a writable 429 into BackoffR; a trunca
   const badDetail = await orchestrator.detail({ job_id: badId, sections: ['attempts'] });
   assert.notEqual(badDetail.attempts?.at(-1)?.side_effect_evidence.kind, 'archive_verified');
   assert.notEqual(badDetail.attempts?.at(-1)?.retry_class, 'backoff_r');
+});
+
+test('DshHeadlessDriver fail-closes zero-side-effect evidence after turn_start or mismatched archive session_id', async (t) => {
+  const box = workspace(t);
+  const dir = await box.dir();
+  const fakeDsh = join(dir, 'dsh-turn-start');
+  await writeExec(fakeDsh, `#!/usr/bin/env node
+const lines = [
+  { type: 'session', sessionId: 'sid-real' },
+  { type: 'status', phase: 'turn_start' },
+];
+for (const l of lines) process.stdout.write(JSON.stringify(l) + '\\n');
+process.stderr.write('429 rate_limit_exceeded\\n');
+process.exit(1);
+`);
+  const driver = new DshHeadlessDriver(
+    { async discover() { return { engine: 'dsh', available: true, source: 'env', readonly_tier: 1, resolved_bin: fakeDsh }; } },
+    new CrossPlatformProcessRunner(),
+    new DshZstdArchiveVerifier(),
+    join(dir, 'no-dsh-home'),
+  );
+  const handle = await driver.spawnAttempt(attemptCtx(dir));
+  const outcome = await handle.result;
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.error_code, 'RATE_LIMIT');
+  assert.equal(outcome.side_effect_evidence.kind, 'none', 'turn_start must prevent rejected_before_turn');
+
+  const mismatchedArchive = join(dir, 'mismatch.v4.jsonl.zstd');
+  await writeFile(mismatchedArchive, twoFrameArchive()); // session_id is "sid-ok"
+  const fakeMismatch = join(dir, 'dsh-mismatch');
+  await writeExec(fakeMismatch, `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({ type: 'session', sessionId: 'sid-other', archive_path: ${JSON.stringify(mismatchedArchive)} }) + '\\n');
+process.stdout.write(JSON.stringify({ type: 'final', text: 'ok', reason: { kind: 'completed' } }) + '\\n');
+process.exit(0);
+`);
+  const mismatchDriver = new DshHeadlessDriver(
+    { async discover() { return { engine: 'dsh', available: true, source: 'env', readonly_tier: 1, resolved_bin: fakeMismatch }; } },
+    new CrossPlatformProcessRunner(),
+    new DshZstdArchiveVerifier(),
+  );
+  const mismatchHandle = await mismatchDriver.spawnAttempt(attemptCtx(dir));
+  const mismatchOutcome = await mismatchHandle.result;
+  assert.equal(mismatchOutcome.ok, false);
+  assert.match(mismatchOutcome.error_message ?? '', /session_id_mismatch/);
+  assert.equal(mismatchOutcome.side_effect_evidence.kind, 'none');
 });

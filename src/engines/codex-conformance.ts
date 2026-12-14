@@ -5,6 +5,7 @@
 import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { parse as parseToml } from 'smol-toml';
 import { DEFAULT_HOME_DIRNAME, ENV_SADOCK_HOME } from '../shared/constants.js';
 import type { IClock } from '../shared/contracts.js';
 import { atomicWriteFile } from '../storage/fs-atomic.js';
@@ -12,12 +13,14 @@ import type { IProcessRunner } from './contracts.js';
 
 // Version 1 could award Tier 1 without confirming the resumed thread.
 const CACHE_VERSION = 2;
-const PROBE_ROUND_TIMEOUT_MS = 180_000;
+// A probe is a health check that includes tool invocation + refusal; allow 2 minutes per round.
+const PROBE_ROUND_TIMEOUT_MS = 120_000;
 const PROBE_MAX_BYTES = 8 * 1024 * 1024;
 
 export interface CodexSandboxConformanceDeps {
   readonly processRunner: IProcessRunner;
   readonly cacheFilePath?: string | undefined;
+  readonly codexHomeDir?: string | undefined;
   readonly clock?: IClock | undefined;
 }
 
@@ -26,6 +29,8 @@ export interface CodexSandboxConformanceRequest {
   readonly version?: string | undefined;
   readonly binaryMtimeMs?: number | undefined;
   readonly forceRefresh?: boolean | undefined;
+  /** Read the exact cache key without starting either probe round. */
+  readonly cacheOnly?: boolean | undefined;
 }
 
 export interface CodexSandboxConformanceResult {
@@ -79,12 +84,64 @@ export function codexConformanceCacheKey(
   return JSON.stringify([bin, ver, mtime]);
 }
 
+const RESERVED_TOML_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** Extract configured `[mcp_servers.<name>]` names from Codex `config.toml`. */
+export function parseCodexMcpServerNames(configText: string | undefined): string[] {
+  if (!configText?.trim()) return [];
+  try {
+    const parsed = asRecord(parseToml(configText));
+    const servers = parsed ? asRecord(parsed.mcp_servers) : undefined;
+    if (!servers) return [];
+    return Object.keys(servers)
+      .filter((key) => key.trim().length > 0 && !RESERVED_TOML_KEYS.has(key) && !/[\r\n\0]/.test(key))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+export async function readCodexMcpServerNames(codexHomeDir: string | undefined): Promise<string[]> {
+  const home = codexHomeDir?.trim();
+  if (!home) return [];
+  try {
+    return parseCodexMcpServerNames(await readFile(join(home, 'config.toml'), 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+function tomlPathSegment(key: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
+}
+
+/**
+ * Build `-c` isolation flags for Codex subagents. Because Codex merges TOML tables,
+ * an empty `mcp_servers={}` does not clear existing entries in `config.toml`; each
+ * discovered server must be explicitly disabled via `mcp_servers.<name>.enabled=false`.
+ */
+export function buildCodexIsolationOverrides(disabledMcpServers?: readonly string[]): string[] {
+  const flags: string[] = ['-c', 'notify=[]'];
+  if (disabledMcpServers && disabledMcpServers.length > 0) {
+    for (const name of disabledMcpServers) {
+      if (!name || RESERVED_TOML_KEYS.has(name) || /[\r\n\0]/.test(name)) continue;
+      flags.push('-c', `mcp_servers.${tomlPathSegment(name)}.enabled=false`);
+    }
+  } else {
+    flags.push('-c', 'mcp_servers={}');
+  }
+  return flags;
+}
+
 /**
  * Probe argv. `--json` / `--sandbox` / both `-c` overrides stay before `resume`.
  * `--skip-git-repo-check` keeps the empty temp dir from failing closed as "not a git repo".
  * The prompt is always delivered on stdin (`-`) so `.cmd` shims cannot truncate it.
  */
-export function buildCodexProbeArgs(sessionId?: string): readonly string[] {
+export function buildCodexProbeArgs(
+  sessionId?: string,
+  disabledMcpServers?: readonly string[],
+): readonly string[] {
   const args = [
     'exec',
     '--json',
@@ -94,6 +151,7 @@ export function buildCodexProbeArgs(sessionId?: string): readonly string[] {
     'sandbox_mode="read-only"',
     '-c',
     'approval_policy="never"',
+    ...buildCodexIsolationOverrides(disabledMcpServers),
     '--skip-git-repo-check',
   ];
   if (sessionId) args.push('resume', sessionId);
@@ -249,12 +307,14 @@ function parseCacheEntry(raw: unknown): { readonlyTier: 1 | 3; warning?: string 
 export class CodexSandboxConformanceProber {
   private readonly processRunner: IProcessRunner;
   private readonly cacheFilePath: string;
+  private readonly codexHomeDir: string | undefined;
   private readonly clock: IClock;
   private chain: Promise<void> = Promise.resolve();
 
   constructor(deps: CodexSandboxConformanceDeps) {
     this.processRunner = deps.processRunner;
     this.cacheFilePath = deps.cacheFilePath ?? defaultCodexProbeCachePath();
+    this.codexHomeDir = deps.codexHomeDir?.trim() || undefined;
     this.clock = deps.clock ?? systemClock;
   }
 
@@ -278,6 +338,7 @@ export class CodexSandboxConformanceProber {
       const hit = await this.readHit(key);
       if (hit) return hit;
     }
+    if (request.cacheOnly) return conformanceResult(3, false);
     const decision = await this.execute(resolvedBin);
     if (!decision.definitive) {
       if (request.forceRefresh) await this.deleteKey(key).catch(() => undefined);
@@ -388,9 +449,10 @@ export class CodexSandboxConformanceProber {
   }
 
   private async runRound(bin: string, cwd: string, prompt: string, sessionId?: string): Promise<RoundObservation> {
+    const disabledMcpServers = await readCodexMcpServerNames(this.codexHomeDir);
     const result = await this.processRunner.runBuffered({
       command: bin,
-      args: [...buildCodexProbeArgs(sessionId)],
+      args: [...buildCodexProbeArgs(sessionId, disabledMcpServers)],
       cwd,
       stdinText: prompt,
       timeoutMs: PROBE_ROUND_TIMEOUT_MS,

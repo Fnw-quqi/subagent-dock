@@ -14,6 +14,7 @@ import { HttpDaemonClient } from '../../src/daemon/client.js';
 import type { CliDaemonBindings, RunningDaemonServerHandle } from '../../src/daemon/contracts.js';
 import { startSadockDaemon } from '../../src/daemon/server.js';
 import { createSadockMcpServer } from '../../src/mcp/index.js';
+import { formatListModelsResult } from '../../src/mcp/formatters.js';
 import { resolveHomePaths, YamlConfigStore } from '../../src/storage/index.js';
 import {
   DAEMON_ROUTES,
@@ -74,17 +75,14 @@ function fakeDriver(engine: keyof typeof MODELS, durationMs: number, stopped: st
   };
 }
 
-async function startFixture(t: TestContext, durationMs = 0) {
+async function startFixture(t: TestContext, durationMs = 0, allowlistEngines: readonly (keyof typeof MODELS)[] = ['dsh', 'codex']) {
   const homeDir = mkdtempSync(join(tmpdir(), 'sadock-mcp-'));
   const stopped: string[] = [];
   const homePaths = resolveHomePaths(homeDir);
   const config = await new YamlConfigStore(homePaths).load();
   writeFileSync(homePaths.configPath, stringify({
     ...config,
-    allowlist: [
-      { engine: 'dsh', model: MODELS.dsh, enabled: true },
-      { engine: 'codex', model: MODELS.codex, enabled: true },
-    ],
+    allowlist: allowlistEngines.map(engine => ({ engine, model: MODELS[engine], enabled: true })),
   }));
   let daemon: RunningDaemonServerHandle | undefined;
   t.after(async () => {
@@ -113,8 +111,9 @@ async function bridge(
   host: 'agy' | 'codex' | 'dsh',
   env: NodeJS.ProcessEnv = {},
   durationMs = 0,
+  allowlistEngines: readonly (keyof typeof MODELS)[] = ['dsh', 'codex'],
 ) {
-  const fixture = await startFixture(t, durationMs);
+  const fixture = await startFixture(t, durationMs, allowlistEngines);
   const server = createSadockMcpServer({
     host, env, client: fixture.rpc, progressIntervalMs: 20, loadDashboardHtml: async () => HTML,
   });
@@ -283,6 +282,50 @@ describe('MCP bridge over linked transports and a loopback daemon', () => {
     assert.partialDeepStrictEqual(result, {
       all_terminal: true, all_succeeded: true, jobs: [{ job_id: jobId, status: 'succeeded' }],
     });
+  });
+
+  it('preserves prompt_file and dsh-subagent fields in MCP task JSON Schema properties', async (t) => {
+    const { client } = await bridge(t, 'dsh');
+    const { tools } = await client.listTools();
+    for (const toolName of ['sadock_validate', 'sadock_dispatch']) {
+      const schema = tools.find(tool => tool.name === toolName)?.inputSchema;
+      const tasks = schema?.properties?.['tasks'] as { items?: { properties?: Record<string, unknown> } } | undefined;
+      assert.ok(tasks?.items?.properties, `${toolName}.tasks item object properties are missing`);
+      for (const field of ['prompt', 'prompt_file', 'stream_idle_timeout_sec', 'allow_non_whitelisted']) {
+        assert.ok(Object.hasOwn(tasks.items.properties, field), `${toolName}.tasks[].${field} is missing`);
+      }
+    }
+  });
+
+  it('auto-discovers dsh when only codex has explicit allowlist entries', async (t) => {
+    const { client, homeDir } = await bridge(t, 'agy', {}, 0, ['codex']);
+    const listed = success(await call(client, 'sadock_list_models', {}));
+    assert.ok(Array.isArray(listed.models));
+    const dsh = (listed.models as { engine: string; enabled: boolean }[]).find(model => model.engine === 'dsh');
+    const codex = (listed.models as { engine: string; enabled: boolean }[]).find(model => model.engine === 'codex');
+    assert.deepEqual([dsh?.enabled, codex?.enabled], [true, true]);
+
+    for (const engine of ['dsh', 'codex'] as const) {
+      const result = success(await call(client, 'sadock_dispatch', {
+        ...dispatchArgs(homeDir, engine, 5),
+        tasks: [{ ...dispatchArgs(homeDir, engine).tasks[0], idempotency_key: `partial-allowlist-${engine}` }],
+      }));
+      assert.equal(result.all_succeeded, true, `${engine} should remain dispatchable`);
+    }
+  });
+
+  it('formats non-numeric engine version labels without a synthetic v prefix', () => {
+    const result = formatListModelsResult({
+      models: [], non_allowlisted_summary: [],
+      engines: [
+        { engine: 'dsh', available: true, version: 'codex-cli 0.177.4', source: 'path', readonly_tier: 1 },
+        { engine: 'codex', available: true, version: '0.177.4', source: 'path', readonly_tier: 1 },
+      ],
+      server_version: '0.1.0', max_batch_items: 12, global_max_concurrent: 12,
+    });
+    assert.match(result.content[0]!.text, /dsh: available codex-cli 0\.177\.4/);
+    assert.doesNotMatch(result.content[0]!.text, /vcodex-cli/);
+    assert.match(result.content[0]!.text, /codex: available v0\.177\.4/);
   });
 
   it('sadock_wait cancel:true stops a running attempt and leaves it cancelled', async (t) => {

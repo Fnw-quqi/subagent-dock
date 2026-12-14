@@ -1,4 +1,4 @@
-import { parse as parseYaml, parseDocument } from 'yaml';
+import { parseDocument } from 'yaml';
 import type { DiscoveredModelDescriptor, EngineModelCatalog } from '../shared/contracts.js';
 import type { SadockErrorCode } from '../shared/errors.js';
 import type { TokenUsageSummary } from '../shared/index.js';
@@ -33,14 +33,14 @@ const MODEL_METADATA = new Set(['maxeffort', 'maxreasoningeffort', 'reasoningeff
 const EFFORT_RANK: Readonly<Record<string, number>> = { none: 0, minimal: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
 const CHANNEL = /^[A-Za-z0-9][\w.:-]*\/[\w.:-]+$/;
 function maxEffortOf(obj: Rec): string {
-  const raw = pick(obj, 'maxeffort', 'maxreasoningeffort', 'reasoningeffort', 'reasoningefforts', 'supportedefforts', 'supportedreasoningefforts', 'efforts', 'effort', 'reasoning');
+  const raw = obj.reasoningEfforts ?? pick(obj, 'maxeffort', 'maxreasoningeffort', 'reasoningeffort', 'reasoningefforts', 'supportedefforts', 'supportedreasoningefforts', 'efforts', 'effort', 'reasoning');
   const list: unknown[] = isRec(raw)
-    ? Object.keys(raw).filter((k) => raw[k] !== false && raw[k] !== null)
+    ? Object.keys(raw).filter((k) => raw[k] != null && !/^(?:none|off|false|)$/i.test(String(raw[k]).trim()))
     : Array.isArray(raw)
       ? raw
       : [raw];
-  const options = list.filter((option): option is string => typeof option === 'string');
-  return options.reduce((best, option) => ((EFFORT_RANK[norm(option)] ?? -1) >= (EFFORT_RANK[norm(best)] ?? -1) ? option.trim() : best), 'high');
+  const options = list.filter((option): option is string => typeof option === 'string' && Object.hasOwn(EFFORT_RANK, norm(option)));
+  return options.reduce((best, option) => ((EFFORT_RANK[norm(option)] ?? -1) >= (EFFORT_RANK[norm(best)] ?? -1) ? option.trim() : best), '') || 'high';
 }
 
 /** Depth-limited walk: any map that identifies a model becomes a candidate; enclosing group keys supply the flags. */
@@ -84,108 +84,142 @@ function collect(node: unknown, ctx: Ctx, ownKey: string | undefined, out: Candi
   }
 }
 
-function hasAllowlistConfiguration(node: unknown, depth = 0): boolean {
-  if (depth > 12) return false;
-  if (Array.isArray(node)) return node.some((item) => hasAllowlistConfiguration(item, depth + 1));
-  if (!isRec(node)) return false;
-  if (Object.keys(node).some((key) => ALLOW.has(norm(key)))) return true;
-  return Object.values(node).some((value) => hasAllowlistConfiguration(value, depth + 1));
-}
-
-function cordisPlugins(node: unknown, out: Rec[] = [], depth = 0): Rec[] {
+function cordisPlugins(node: unknown, id: string, out: Rec[] = [], depth = 0): Rec[] {
   if (depth > 12) return out;
   if (Array.isArray(node)) {
-    for (const item of node) cordisPlugins(item, out, depth + 1);
+    for (const item of node) cordisPlugins(item, id, out, depth + 1);
   } else if (isRec(node)) {
-    const id = norm(pick(node, 'id'));
-    const name = norm(pick(node, 'name'));
-    if (id === 'llmpiai' || name === 'deepseekaidshllmpiai') out.push(node);
-    else for (const value of Object.values(node)) cordisPlugins(value, out, depth + 1);
+    if (node.id === id || node.name === `@deepseek-ai/dsh-${id}`) out.push(node);
+    else if (node.id === undefined) {
+      for (const value of Object.values(node)) cordisPlugins(value, id, out, depth + 1);
+    }
   }
   return out;
 }
 
-function addCordisModels(plugin: Rec, defaultAllowlisted: boolean, out: Candidate[]): void {
+function addCordisModels(plugin: Rec, out: Candidate[]): void {
   const config = pick(plugin, 'config');
   if (!isRec(config)) return;
   const providers = pick(config, 'providers');
   if (!isRec(providers)) return;
-  for (const [providerId, providerConfig] of Object.entries(providers)) {
-    if (!isRec(providerConfig)) continue;
+  for (const [key, providerConfig] of Object.entries(providers)) {
+    const providerId = key.trim();
+    if (!providerId || !isRec(providerConfig)) continue;
     const models = pick(providerConfig, 'models');
     if (Array.isArray(models)) {
-      for (const item of models) addModel(item, undefined, providerId, defaultAllowlisted, out);
+      for (const item of models) addModel(item, undefined, providerId, out);
     } else if (isRec(models)) {
-      for (const [modelKey, item] of Object.entries(models)) addModel(item, modelKey, providerId, defaultAllowlisted, out);
+      for (const [modelKey, item] of Object.entries(models)) addModel(item, modelKey, providerId, out);
     }
   }
 }
 
-function addModel(value: unknown, key: string | undefined, providerId: string, defaultAllowlisted: boolean, out: Candidate[]): void {
+function addModel(value: unknown, key: string | undefined, providerId: string, out: Candidate[]): void {
   if (typeof value !== 'string' && !isRec(value)) return;
   const model = typeof value === 'string'
-    ? (key ?? value)
-    : str(pick(value, 'model', 'modelid', 'slug', 'id')) ?? key;
-  if (!model || NON_IDENT.has(norm(model))) return;
+    ? str(key ?? value)
+    : str(value.id) ?? str(pick(value, 'model', 'modelid', 'slug')) ?? str(key);
+  if (!model) return;
   const prefix = `${providerId}/`;
-  const normalizedModel = model.startsWith(prefix) ? model.slice(prefix.length) : model;
   out.push({
     provider: providerId,
-    model: normalizedModel,
+    model: model.startsWith(prefix) ? model.slice(prefix.length) : model,
     display_name: isRec(value) ? str(pick(value, 'displayname', 'label', 'title', 'name')) : undefined,
     max_effort: isRec(value) ? maxEffortOf(value) : 'high',
-    allowlisted: isRec(value) ? flag(pick(value, 'allowlisted', 'whitelisted', 'enabled'), defaultAllowlisted) : defaultAllowlisted,
+    allowlisted: isRec(value) ? flag(pick(value, 'allowlisted', 'whitelisted', 'enabled'), true) : true,
     recommended: isRec(value) ? flag(pick(value, 'recommended', 'default'), false) : false,
   });
 }
 
-/** Parses `dsh --profile headless --dump-config`; tolerant to keyed, listed or Cordis plugin layouts. */
-export function parseDshDumpConfig(yamlText: string): EngineModelCatalog {
+function parseConfig(text: string): unknown {
+  const doc = parseDocument(text, {
+    logLevel: 'silent',
+    customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (source: string) => source }],
+  });
+  if (doc.errors.length) throw doc.errors[0];
+  return doc.toJS();
+}
+
+/** A desktop patch grants access only to exact provider/model pairs, never to a provider as a whole. */
+function allowedChannels(settings: Rec[]): Set<string> {
+  const allowed = new Set<string>();
+  for (const { config } of settings) {
+    if (!isRec(config) || !Array.isArray(config.allowedModels)) return new Set();
+    for (const item of config.allowedModels) {
+      if (!isRec(item)) return new Set();
+      const provider = str(item.provider);
+      const model = str(item.model);
+      if (!provider || !model) return new Set();
+      allowed.add(`${provider}/${model}`);
+    }
+  }
+  return allowed;
+}
+
+type DshModelCatalog = EngineModelCatalog & { readonly non_allowlisted_models: readonly DiscoveredModelDescriptor[] };
+
+/** Only the effective headless config supplies models; desktop supplies policy, not additional models. */
+export function parseDshDumpConfig(yamlText: string, desktopPatchYaml?: string): DshModelCatalog {
   const found: Candidate[] = [];
-  let parsed: unknown;
+  let allowed: Set<string> | undefined;
   try {
-    const yamlOptions = {
-      logLevel: 'silent' as const,
-      customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (source: string) => source }],
-    };
-    const document = parseDocument(yamlText, yamlOptions);
-    if (document.errors.length > 0) throw document.errors[0];
-    parsed = parseYaml(yamlText, yamlOptions);
-    collect(parsed, { allowlisted: false, recommended: false, providerKey: undefined, inModels: false }, undefined, found, 0);
-    const defaultAllowlisted = !hasAllowlistConfiguration(parsed);
-    for (const plugin of cordisPlugins(parsed)) addCordisModels(plugin, defaultAllowlisted, found);
+    const parsed = parseConfig(yamlText);
+    const plugins = cordisPlugins(parsed, 'llm-pi-ai');
+    if (plugins.length) {
+      for (const plugin of plugins) addCordisModels(plugin, found);
+      const settings = cordisPlugins(parsed, 'subagent-model-selection-settings');
+      if (settings.length) allowed = allowedChannels(settings);
+    } else {
+      collect(parsed, { allowlisted: false, recommended: false, providerKey: undefined, inModels: false }, undefined, found, 0);
+    }
   } catch (err) {
-    return { models: [], non_allowlisted_summary: [`yaml_parse_error: ${err instanceof Error ? err.message : String(err)}`] };
+    return { models: [], non_allowlisted_models: [], non_allowlisted_summary: [`yaml_parse_error: ${err instanceof Error ? err.message : String(err)}`] };
+  }
+  if (desktopPatchYaml !== undefined) {
+    try {
+      const settings = cordisPlugins(parseConfig(desktopPatchYaml), 'subagent-model-selection-settings');
+      if (settings.length) allowed = allowedChannels(settings);
+    } catch {
+      // A broken desktop policy cannot expose the whole headless catalog.
+      allowed = new Set();
+    }
   }
   const channelOf = (candidate: Candidate): string => (candidate.provider === undefined ? candidate.model : `${candidate.provider}/${candidate.model}`);
-  const exposed = new Set(found.filter((candidate) => candidate.allowlisted || candidate.recommended).map(channelOf));
+  const exposed = allowed ?? new Set(found.filter((candidate) => candidate.allowlisted || candidate.recommended).map(channelOf));
   const unique = [...new Map<string, Candidate>(found.map((candidate) => [channelOf(candidate), candidate] as const)).values()];
   const models: DiscoveredModelDescriptor[] = [];
-  const nonAllowlisted: string[] = [];
+  const nonAllowlisted: DiscoveredModelDescriptor[] = [];
   for (const candidate of unique) {
     const channel = channelOf(candidate);
-    if (!exposed.has(channel)) { nonAllowlisted.push(`${channel}: not allowlisted`); continue; }
-    models.push({
+    const target = exposed.has(channel) ? models : nonAllowlisted;
+    target.push({
       engine: 'dsh', model: candidate.model, display_name: candidate.display_name ?? candidate.model, channel,
       max_effort: candidate.max_effort, readonly_tier: 1, ...(candidate.provider !== undefined ? { provider: candidate.provider } : {}),
     });
   }
-  return { models, non_allowlisted_summary: nonAllowlisted };
+  return {
+    models, non_allowlisted_models: nonAllowlisted,
+    non_allowlisted_summary: nonAllowlisted.map(({ channel }) => `${channel}: not allowlisted`),
+  };
 }
 
 export interface DshErrorClassification { code: SadockErrorCode; engine_code?: string; overload_exhausted_reason?: string }
 /** Most specific cause first; the named group captures the engine's own error token. */
 const ERROR_RULES: readonly (readonly [SadockErrorCode, RegExp])[] = [
-  ['AUTH', /\b(?<ec>401|auth_unavailable|invalid_api_key|invalid api key|unauthori[sz]ed|unauthenticated|authentication_error|not logged in|login required)\b/i],
-  ['QUOTA', /\b(?<ec>insufficient_quota|insufficient quota|quota_exceeded|quota exceeded|exceeded (?:your |the )?quota|out of quota|balance|billing)\b/i],
+  ['INVALID_REQUEST', /\b(?<ec>(?:unknown|unrecogni[sz]ed|unexpected|unsupported)[ _-]+(?:option|argument|flag)s?|invalid_request|too many arguments|missing required argument)\b/i],
+  ['QUOTA', /(?<ec>余额|额度|\b(?:insufficient[ _-](?:quota|balance)|quota[ _-]exceeded|exceeded (?:your |the )?(?:current )?quota|out of quota|quota|balance|billing)\b)/i],
+  ['AUTH', /\b(?<ec>401|auth|auth_unavailable|invalid_api_key|invalid api key|unauthori[sz]ed|unauthenticated|authentication_error|authentication required|not logged in|login required)\b/i],
+  ['JOB_TIMEOUT', /\b(?<ec>stream[ _-]idle[ _-]timeout|job_timeout|timeout)\b/i],
   ['RATE_LIMIT', /\b(?<ec>429|rate_limit_exceeded|rate_limit(?:ed)?|rate limit(?:ed)?|ratelimit(?:ed)?|too many requests)\b/i],
-  ['OVERLOAD', /\b(?<ec>503|overload(?:ed|ing)?|service unavailable|server busy)\b/i],
-  ['TRANSPORT', /\b(?<ec>econnreset|unexpected eof|unexpected end of (?:json|stream|input)|socket hang up|epipe|econnrefused|enotfound|fetch failed)\b/i],
-  ['PI_AI_ERROR', /\b(?<ec>spent on reasoning|thinking exhausted|max_tokens|max output tokens|output (?:was )?truncated)\b/i],
+  ['OVERLOAD', /\b(?<ec>503|overload(?:ed|ing)?|server_is_overloaded|service unavailable|server busy)\b/i],
+  ['TRANSPORT', /\b(?<ec>transport|econnreset|unexpected eof|unexpected end of (?:json|stream|input)|socket hang up|epipe|econnrefused|enotfound|fetch failed)\b/i],
+  ['PI_AI_ERROR', /\b(?<ec>spent on reasoning|thinking exhausted|max[_-]tokens|max output tokens|output (?:was )?truncated)\b/i],
   ['CWD_MISMATCH', /\b(?<ec>cwd_mismatch|cwd mismatch|working directory mismatch|directory mismatch)\b/i],
   ['IMAGE_OFFLOAD_REQUIRED', /\b(?<ec>image_offload_required|image offload(?: required)?|offload required|image not supported)\b/i],
   ['SESSION_BUSY', /\b(?<ec>session_busy|session (?:is )?busy|session_locked|session (?:is )?locked|locked by another|session in use)\b/i],
+  ['EMPTY_RESPONSE', /\b(?<ec>empty_response|empty response|empty_stream)\b/i],
   ['INVALID_REQUEST', /\b(?<ec>invalid[a-z_]*)/i],
+  ['PI_AI_ERROR', /\b(?<ec>pi_ai_error)\b/i],
 ];
 
 export function classifyDshError(rawText: string, exitCode: number | null, timedOut: boolean): DshErrorClassification {
@@ -204,7 +238,7 @@ export function classifyDshError(rawText: string, exitCode: number | null, timed
   return { code: exitCode === 0 ? 'EMPTY_RESPONSE' : 'SERVER' };
 }
 
-const TERMINAL = new Set(['streamcomplete', 'streamend', 'endofstream', 'eos', 'done', 'complete', 'completed', 'finish', 'finished', 'end', 'ended', 'result', 'turnend', 'turncomplete', 'sessionend', 'sessioncomplete', 'closed', 'exit']);
+const TERMINAL = new Set(['final', 'streamcomplete', 'streamend', 'endofstream', 'eos', 'done', 'complete', 'completed', 'finish', 'finished', 'end', 'ended', 'result', 'turnend', 'turncomplete', 'sessionend', 'sessioncomplete', 'closed', 'exit']);
 const TOOL_START = /^(?:toolcall|toolcallstart|toolcallstarted|toolstart|tooluse|functioncall|toolinvocation)$/;
 const TOOL_DONE = /^(?:completed?|done|finished|ended|result|output)$/;
 const FAILED = /^(?:(?:stream|session|run|turn|fatal|engine|pi)?(?:error|failed|failure|aborted)|fatal)$/;
@@ -215,11 +249,25 @@ const PATH_KEYS = ['archivepath', 'archive', 'zstdpath', 'sessionarchive', 'arch
 export interface DshStreamState {
   session_id?: string; archive_path?: string; events_path?: string;
   tool_call_count: number; final_answer?: string; draft_answer: string; modified_files: string[];
-  usage?: TokenUsageSummary; progress_made: boolean; stream_complete: boolean; error_text?: string;
+  usage?: TokenUsageSummary; progress_made: boolean; stream_complete: boolean; turn_started?: boolean;
+  final_reason?: string; error_code?: string; error_text?: string;
 }
 
 export function createDshStreamState(): DshStreamState {
   return { tool_call_count: 0, draft_answer: '', modified_files: [], progress_made: false, stream_complete: false };
+}
+
+export function isValidDshSessionId(id: unknown): id is string {
+  return typeof id === 'string' && /^[A-Za-z0-9._][A-Za-z0-9._-]{0,127}$/.test(id) && id !== '.' && !id.includes('..');
+}
+
+function addStepUsage(state: DshStreamState, usage: Rec): void {
+  for (const key of ['input_tokens', 'output_tokens', 'total_tokens'] as const) {
+    const value = pick(usage, key);
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) continue;
+    const sum = (state.usage?.[key] ?? 0) + value;
+    if (Number.isSafeInteger(sum)) (state.usage ??= {})[key] = sum;
+  }
 }
 
 /** Text from a plain scalar or from OpenAI-style content blocks. */
@@ -235,12 +283,12 @@ export function parseDshJsonLine(state: DshStreamState, line: string): DshStream
   if (!isRec(event)) return state;
   const nested = [pick(event, 'toolcall', 'data', 'payload')].find(isRec);
   const view: Rec = nested === undefined ? event : { ...nested, ...event };
-  const type = norm(pick(view, 'type', 'event', 'kind', 'eventtype'));
-  const body = textOf(pick(view, 'finalanswer', 'answer', 'finaltext', 'finalmessage', 'text', 'content', 'message', 'output'));
-  const terminal = TERMINAL.has(type) || pick(view, 'streamcomplete') === true;
-  const sessionId = str(pick(view, 'sessionid', 'session'));
-  if (sessionId !== undefined && state.session_id === undefined) state.session_id = sessionId;
-  if (sessionId !== undefined) state.progress_made = true;
+  const type = norm(view.type ?? pick(view, 'event', 'kind', 'eventtype'));
+  const phase = type === 'status' ? norm(view.phase) : type;
+  const terminal = TERMINAL.has(type) || (type === 'status' && phase === 'turnend') || pick(view, 'streamcomplete') === true;
+  const sessionId = pick(view, 'sessionid', 'session') || (type === 'session' ? view.id : undefined);
+  if (isValidDshSessionId(sessionId)) state.session_id ??= sessionId;
+  if (phase === 'turnstart' || phase === 'stepstart') state.turn_started = true;
   for (const key of PATH_KEYS) {
     const value = str(pick(view, key));
     if (value?.endsWith('.zstd') && state.archive_path === undefined) state.archive_path = value;
@@ -258,13 +306,41 @@ export function parseDshJsonLine(state: DshStreamState, line: string): DshStream
     const path = str(file);
     if (path !== undefined && !state.modified_files.includes(path)) state.modified_files.push(path);
   }
-  const failed = FAILED.test(type);
-  if (body !== undefined && (terminal || pick(view, 'finalanswer', 'answer', 'finaltext', 'finalmessage') !== undefined || pick(view, 'isfinal') === true)) state.final_answer = body;
-  else if (body !== undefined && !failed && !/user|tool|system/.test(`${type} ${norm(pick(view, 'role'))}`)) state.draft_answer += (state.draft_answer ? '\n' : '') + body;
-  const usage = pick(view, 'usage');
-  if (isRec(usage)) state.usage = usage as unknown as TokenUsageSummary;
-  if (failed) state.error_text = [state.error_text, [str(pick(view, 'code')), body ?? str(pick(view, 'error', 'reason'))].filter((part): part is string => part !== undefined).join(': ')].filter(Boolean).join('\n');
-  if (terminal || body !== undefined || state.tool_call_count > 0 || state.modified_files.length > 0) state.progress_made = true;
+  if (state.tool_call_count > 0 || state.modified_files.length > 0 || phase === 'stepend') state.progress_made = true;
   if (terminal) state.stream_complete = true;
+  const usage = pick(view, 'usage');
+  if (isRec(usage) && (phase === 'stepend' || (type !== 'status' && !state.usage))) addStepUsage(state, usage);
+
+  // A turn_end can carry the only detailed error. A final is terminal even when it failed.
+  const ending = type === 'final' || phase === 'turnend';
+  const reason = ending && isRec(view.reason) ? view.reason : undefined;
+  const kind = str(reason?.kind) ?? (type === 'final' && view.reason === null ? 'missing_turn' : undefined);
+  const error = isRec(reason?.error) ? reason.error : undefined;
+  if (kind !== undefined) state.final_reason = kind;
+  if (FAILED.test(type) || error || (kind !== undefined && kind !== 'completed')) {
+    const code = str(error?.code ?? view.code);
+    const message = str(error?.message ?? view.message) ?? str(view.error) ?? str(view.reason);
+    if (code) state.error_code = code;
+    const diagnostic = [code, message].filter(Boolean).join(': ') || `dsh: ${kind ?? type}`;
+    if (!state.error_text || (state.error_text !== diagnostic && (code || message))) {
+      state.error_text = [state.error_text, diagnostic].filter(Boolean).join('\n');
+    }
+    return state;
+  }
+  if (type === 'status' || type === 'session' || /^(?:thinking|reasoning)/.test(type)) return state;
+  if (type === 'text') {
+    const delta = typeof view.delta === 'string' ? view.delta : view.text;
+    if (typeof delta === 'string' && delta.length > 0) {
+      state.draft_answer += delta;
+      state.progress_made = true;
+    }
+    return state;
+  }
+  if (type === 'final' && kind === 'completed' && !state.error_code) delete state.error_text;
+  const body = type === 'final' && typeof view.text === 'string' ? view.text
+    : textOf(pick(view, 'finalanswer', 'answer', 'finaltext', 'finalmessage', 'text', 'content', 'message', 'output'));
+  if (body !== undefined && (terminal || pick(view, 'finalanswer', 'answer', 'finaltext', 'finalmessage') !== undefined || pick(view, 'isfinal') === true)) state.final_answer = body;
+  else if (body !== undefined && !/user|tool|system/.test(`${type} ${norm(pick(view, 'role'))}`)) state.draft_answer += (state.draft_answer ? '\n' : '') + body;
+  if (terminal || body !== undefined) state.progress_made = true;
   return state;
 }

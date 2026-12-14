@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { open, stat } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, open, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { matchChannelRuleEntry } from './slot-scheduler.js';
 import {
   AppJobActionInputSchema, AppJobLogsInputSchema, AppProbeEnginesInputSchema,
   AppSaveConfigInputSchema, AppSnapshotInputSchema, DashboardInputSchema,
@@ -25,7 +27,7 @@ import {
   type JobAttemptRecord, type JobCasPatch, type JobLogEntry, type JobRecord, type JobStatus,
   type JobSummaryView, type ListModelsRequest, type ListModelsResponse,
   type ManifestVerificationResult, type ModelInfo, type OrchestratorChangeEvent,
-  type ProcessFingerprint, type ProcessLivenessProbe, type ReadonlyTier,
+   type ProcessFingerprint, type ProcessLivenessProbe, type ReadonlyTier, type ResolvedDispatchTaskInput,
   type ReconciliationResult, type RequestFingerprintFn, type RetryClass,
   type RunningAttemptHandle, type SadockConfig, type SadockErrorCode, type SideEffectEvidence,
   type TimerHandle, type TokenUsageSummary, type TransitionTrigger, type ValidateRequest,
@@ -48,6 +50,7 @@ export interface SadockOrchestratorOptions {
 }
 
 type Task = InternalDispatchTaskInput;
+type ResolvedTask = ResolvedDispatchTaskInput;
 type Model = {
   engine: InternalEngineKind;
   provider?: string;
@@ -77,6 +80,8 @@ const systemClock: IClock = {
 const noEvidence: SideEffectEvidence = { kind: 'none', tool_call_count: 0, stream_complete: false };
 const localTrust = { host: 'legacy', env_depth: 0 } as const;
 const backoffMs = [5_000, 15_000, 30_000, 60_000];
+const MAX_PROMPT_FILE_BYTES = 1_048_576;
+const STREAM_IDLE_TIMEOUT_METADATA_KEY = '__sadock_stream_idle_timeout_sec';
 const byteSize = (value: unknown): number => Buffer.byteLength(JSON.stringify(value) ?? '');
 type DefinedFields<T> = { [K in keyof T as undefined extends T[K] ? never : K]: Exclude<T[K], undefined> };
 function omitUndefined<T extends Record<string, unknown>>(value: T): DefinedFields<T> {
@@ -382,22 +387,27 @@ export class SadockOrchestrator implements IDaemonClient {
     return Array.from(this.discovery.values(), info => info.probe);
   }
 
-  private model(task: Pick<Task, 'engine' | 'model' | 'provider' | 'metadata'>): Model & { enabled: boolean; available: boolean } {
+  private model(task: Pick<Task, 'engine' | 'model' | 'provider' | 'metadata' | 'allow_non_whitelisted'>): Model & { enabled: boolean; available: boolean } {
     const { engine, model, metadata } = task;
     const discovery = this.discovery.get(engine);
     const matches = (m: { model: string; provider?: string | undefined }) => m.model === model &&
       (!task.provider || !m.provider || m.provider === task.provider);
     const entry = this.config.allowlist.find(m => (engine === 'mock' || m.engine === engine) && matches(m));
     const descriptor = discovery?.catalog.models.find(matches);
-    const provider = task.provider ?? entry?.provider ?? descriptor?.provider;
+    const nonAllowlistedDescriptor = task.allow_non_whitelisted === true
+      ? discovery?.catalog.non_allowlisted_models?.find(matches)
+      : undefined;
+    const catalogDescriptor = descriptor ?? nonAllowlistedDescriptor;
+    const provider = task.provider ?? entry?.provider ?? catalogDescriptor?.provider;
     const mockTier = engine === 'mock' ? metadata?.readonly_tier : undefined;
     const mockChannel = engine === 'mock' ? metadata?.channel : undefined;
     const readonly_tier: ReadonlyTier = mockTier === 1 || mockTier === 2 || mockTier === 3 ? mockTier
-      : descriptor?.readonly_tier ?? discovery?.probe.readonly_tier ?? 3;
+      : catalogDescriptor?.readonly_tier ?? discovery?.probe.readonly_tier ?? 3;
     const channel = typeof mockChannel === 'string' && mockChannel.trim() ? mockChannel
-      : entry?.channel ?? descriptor?.channel ?? provider ?? (Object.hasOwn(this.config.channels, model) ? model : engine);
+      : entry?.channel ?? catalogDescriptor?.channel ?? provider ?? (Object.hasOwn(this.config.channels, model) ? model : engine);
+    const engineHasAllowlist = this.config.allowlist.some(item => item.engine === engine);
     return { engine, model, ...(provider === undefined ? {} : { provider }), channel, readonly_tier,
-      enabled: entry?.enabled ?? (engine === 'mock' || (this.config.allowlist.length === 0 && descriptor !== undefined)),
+      enabled: entry?.enabled ?? (engine === 'mock' || (!engineHasAllowlist && descriptor !== undefined) || nonAllowlistedDescriptor !== undefined),
       available: discovery?.probe.available === true };
   }
 
@@ -409,11 +419,12 @@ export class SadockOrchestrator implements IDaemonClient {
       for (const [kind, info] of results) this.discovery.set(kind, info);
       const models: ModelInfo[] = [];
       const other = new Set<string>();
-      const zeroConfigAutoDiscovery = this.config.allowlist.length === 0;
       for (const { catalog } of results.values()) {
         for (const text of catalog.non_allowlisted_summary) other.add(text);
-        if (zeroConfigAutoDiscovery) {
-          for (const item of catalog.models) {
+        for (const item of catalog.models) {
+          const engineHasAllowlist = this.config.allowlist.some(entry => entry.engine === item.engine);
+          const configured = this.config.allowlist.some(m => m.engine === item.engine && m.model === item.model && (!m.provider || item.provider === m.provider));
+          if (!engineHasAllowlist) {
             const { provider, channel, readonly_tier } = this.model(item);
             models.push(omitUndefined({
               engine: item.engine,
@@ -427,25 +438,19 @@ export class SadockOrchestrator implements IDaemonClient {
               quota: item.quota,
               breaker_state: this.breaker.getState(channel),
             }) as ModelInfo);
-          }
-        } else {
-          for (const item of catalog.models) {
-            if (!this.config.allowlist.some(m => m.engine === item.engine && m.model === item.model && (!m.provider || item.provider === m.provider))) {
-              other.add(`${item.engine}:${item.model}`);
-            }
+          } else if (!configured) {
+            other.add(`${item.engine}:${item.model}`);
           }
         }
       }
-      if (!zeroConfigAutoDiscovery) {
-        for (const entry of this.config.allowlist) {
-          const { engine, model, enabled } = entry;
-          if (!req.include_disabled && !enabled) continue;
-          const { provider, channel, readonly_tier } = this.model(entry);
-          const d = this.discovery.get(engine)?.catalog.models.find(m => m.model === model && (!provider || !m.provider || provider === m.provider));
-          models.push(omitUndefined({ engine, model, provider, channel, readonly_tier, enabled,
-            display_name: entry.display_name ?? d?.display_name ?? model, max_effort: entry.max_effort ?? d?.max_effort ?? 'default',
-            quota: d?.quota, breaker_state: this.breaker.getState(channel) }) as ModelInfo);
-        }
+      for (const entry of this.config.allowlist) {
+        const { engine, model, enabled } = entry;
+        if (!req.include_disabled && !enabled) continue;
+        const { provider, channel, readonly_tier } = this.model(entry);
+        const d = this.discovery.get(engine)?.catalog.models.find(m => m.model === model && (!provider || !m.provider || provider === m.provider));
+        models.push(omitUndefined({ engine, model, provider, channel, readonly_tier, enabled,
+          display_name: entry.display_name ?? d?.display_name ?? model, max_effort: entry.max_effort ?? d?.max_effort ?? 'default',
+          quota: d?.quota, breaker_state: this.breaker.getState(channel) }) as ModelInfo);
       }
       return { models, non_allowlisted_summary: [...other], engines: this.probes(), server_version: this.info().version,
         max_batch_items: DEFAULT_MAX_BATCH_ITEMS, global_max_concurrent: this.config.global_max_concurrent };
@@ -483,6 +488,47 @@ export class SadockOrchestrator implements IDaemonClient {
       ...(chosen !== primary ? { fallback_from_model: primary.model } : {}) };
   }
 
+  private async resolvePrompt(task: Task): Promise<ResolvedTask> {
+    const { prompt, prompt_file: promptFile, ...rest } = task;
+    if ((prompt === undefined) === (promptFile === undefined)) {
+      throw new SadockError('INVALID_ARGUMENT', 'Provide exactly one of prompt or prompt_file.');
+    }
+    if (prompt !== undefined) return { ...rest, prompt };
+
+    try {
+      const pathInfo = await lstat(promptFile!);
+      if (pathInfo.isSymbolicLink() || !pathInfo.isFile()) throw new Error('not a regular non-symlink file');
+      const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+      const file = await open(promptFile!, flags);
+      try {
+        const openedInfo = await file.stat();
+        if (!openedInfo.isFile() || openedInfo.size > MAX_PROMPT_FILE_BYTES ||
+          (process.platform !== 'win32' && (openedInfo.dev !== pathInfo.dev || openedInfo.ino !== pathInfo.ino))) {
+          throw new Error(openedInfo.size > MAX_PROMPT_FILE_BYTES ? 'file exceeds 1 MiB' : 'file changed or is not regular');
+        }
+        const buffer = Buffer.alloc(MAX_PROMPT_FILE_BYTES + 1);
+        let bytesRead = 0;
+        while (bytesRead < buffer.length) {
+          const read = await file.read(buffer, bytesRead, buffer.length - bytesRead, bytesRead);
+          if (read.bytesRead === 0) break;
+          bytesRead += read.bytesRead;
+        }
+        if (bytesRead > MAX_PROMPT_FILE_BYTES) throw new Error('file exceeds 1 MiB');
+        const body = new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, bytesRead));
+        if (!/\S/.test(body)) throw new Error('file contains an empty prompt');
+        return { ...rest, prompt: body };
+      } finally {
+        await file.close();
+      }
+    } catch (error) {
+      throw new SadockError('INVALID_ARGUMENT', `Invalid prompt_file ${promptFile}: ${messageOf(error)}`, { cause: error });
+    }
+  }
+
+  private channelBucket(channel: string): string {
+    return matchChannelRuleEntry(channel, this.config.channels)?.key ?? channel;
+  }
+
   private assertWriteSet(task: Pick<Task, 'permission_mode' | 'write_paths' | 'cwd'>, excludeJobId?: string): void {
     if (task.permission_mode === 'read-only') return;
     const paths = task.write_paths?.length ? task.write_paths : [task.cwd];
@@ -509,18 +555,25 @@ export class SadockOrchestrator implements IDaemonClient {
       for (const [index, input] of tasks.entries()) {
         const item = PublicDispatchTaskInputSchema.safeParse(input);
         if (!item.success) continue;
-        const task = item.data;
-        const lookup = await this.ledger.lookupIdempotency(task.idempotency_key, this.options.computeRequestFingerprint(task));
         const errors = parsed.success ? [] : parsed.error.issues.filter(i => i.path[1] === index).map(i => i.message);
         const warnings: string[] = [];
-        const model = lookup.existingJob ?? this.model(task);
+        let task: ResolvedTask | undefined;
+        let lookup: Awaited<ReturnType<ILedgerStore['lookupIdempotency']>> = { state: 'new' };
+        try {
+          task = await this.resolvePrompt(item.data);
+          lookup = await this.ledger.lookupIdempotency(task.idempotency_key, this.options.computeRequestFingerprint(task));
+        } catch (error) {
+          errors.push(error instanceof SadockError ? `${error.code}: ${error.message}` : messageOf(error));
+        }
+        const model = lookup.existingJob ?? this.model(task ?? item.data);
         if (lookup.state === 'existing_conflict') errors.push('IDEMPOTENCY_CONFLICT');
-        if (lookup.state === 'new') {
+        if (lookup.state === 'new' && task !== undefined) {
           try { this.assertWriteSet(task); this.resolveModel(task); }
           catch (error) { errors.push(error instanceof SadockError ? `${error.code}: ${error.message}` : messageOf(error)); }
         }
-        if (task.permission_mode === 'read-only' && model.readonly_tier === 3) warnings.push('Tier 3: prompt-only read-only protection.');
-        verdicts.push(omitUndefined({ index, name: task.name, idempotency_key: task.idempotency_key, valid: !errors.length,
+        const parsedTask = item.data;
+        if (parsedTask.permission_mode === 'read-only' && model.readonly_tier === 3) warnings.push('Tier 3: prompt-only read-only protection.');
+        verdicts.push(omitUndefined({ index, name: parsedTask.name, idempotency_key: parsedTask.idempotency_key, valid: !errors.length,
           idempotency_state: lookup.state, existing_job_id: lookup.existingJob?.job_id, resolved_channel: model.channel,
           readonly_tier: model.readonly_tier, errors, warnings }) as ValidateTaskVerdict);
       }
@@ -536,12 +589,14 @@ export class SadockOrchestrator implements IDaemonClient {
   async dispatchInternal(raw: InternalDispatchRequest, signal?: AbortSignal): Promise<DispatchResponse> {
     const req = parse(InternalDispatchRequestSchema, raw);
     const admitted = await this.request(async () => {
+      // Resolve and validate every prompt file before recursion, idempotency, or ledger admission.
+      const tasks = await Promise.all(req.tasks.map(task => this.resolvePrompt(task)));
       const context = this.options.antiRecursion.assertDispatchAllowed(req.trust, this.config.max_nesting_depth,
         id => this.jobs.get(id)?.nesting_depth);
       const batch_id = `batch_${randomUUID()}`;
       const created_at = this.clock.nowIso();
       const records: JobRecord[] = [];
-      for (const task of req.tasks) {
+      for (const task of tasks) {
         if ((task.engine === 'mock' || task.metadata !== undefined) && this.options.allowMockEngine !== true) {
           throw new SadockError('INVALID_REQUEST', 'Mock engines and test controls are disabled.');
         }
@@ -554,10 +609,17 @@ export class SadockOrchestrator implements IDaemonClient {
         }
         this.assertWriteSet(task);
         const model = this.resolveModel(task, req.fallback_policy);
-        records.push(omitUndefined({ ...task, ...model, job_id: `job_${randomUUID()}`, batch_id, created_at, updated_at: created_at,
+        const { stream_idle_timeout_sec: taskStreamTimeout, allow_non_whitelisted: _allowNonWhitelisted,
+          metadata: taskMetadata, ...jobTask } = task;
+        const ruleStreamTimeout = matchChannelRuleEntry(model.channel, this.config.channels)?.rule.stream_idle_timeout_sec;
+        const { [STREAM_IDLE_TIMEOUT_METADATA_KEY]: _callerTimeout, ...safeMetadata } = taskMetadata ?? {};
+        const streamIdleTimeout = taskStreamTimeout ?? ruleStreamTimeout;
+        const metadata = { ...safeMetadata, ...(streamIdleTimeout === undefined ? {} : { [STREAM_IDLE_TIMEOUT_METADATA_KEY]: streamIdleTimeout }) };
+        records.push(omitUndefined({ ...jobTask, ...model, job_id: `job_${randomUUID()}`, batch_id, created_at, updated_at: created_at,
           request_fingerprint, status: 'queued' as const, state_version: 0, cancel_tombstone: false, attempts: [], modified_files: [],
           write_paths: task.write_paths ?? [], parent_job_id: context.parent_job_id, nesting_depth: context.effective_depth,
-          auto_resume: task.auto_resume ?? req.auto_resume ?? this.config.auto_resume.enabled, fallback_policy: req.fallback_policy }) as JobRecord);
+          auto_resume: task.auto_resume ?? req.auto_resume ?? this.config.auto_resume.enabled,
+          metadata: Object.keys(metadata).length ? metadata : undefined, fallback_policy: req.fallback_policy }) as JobRecord);
       }
       const { jobs, replayed_job_ids } = await this.ledger.admitBatch({ batch_id, host: context.host, created_at,
         job_ids: records.map(job => job.job_id) }, records);
@@ -910,16 +972,19 @@ export class SadockOrchestrator implements IDaemonClient {
         }
         const child = this.options.antiRecursion.issueChildEnv(job.job_id, job.nesting_depth);
         const env = { ...child.env, ...(job.engine === 'mock' ? {} : override ? { [job.engine === 'dsh' ? 'DSH_BIN' : 'CODEX_BIN']: override } : {}) };
+        const { [STREAM_IDLE_TIMEOUT_METADATA_KEY]: savedStreamIdleTimeout, ...engineMetadata } = job.metadata ?? {};
+        const ruleStreamTimeout = matchChannelRuleEntry(job.channel, this.config.channels)?.rule.stream_idle_timeout_sec;
         const context = omitUndefined({
           jobId: job.job_id, batchId: job.batch_id, attempt: attemptNumber, engine: job.engine, model: job.model,
           provider: job.provider, channel: job.channel, prompt, cwd: job.cwd, permissionMode: job.permission_mode,
           readonlyTier: job.readonly_tier, sessionId: job.session_id, reasoningEffort: job.reasoning_effort,
           timeoutMs: job.timeout_sec === undefined ? undefined : job.timeout_sec * 1000,
-          streamIdleTimeoutMs: this.config.channels[job.channel]?.stream_idle_timeout_sec === undefined ? undefined
-            : this.config.channels[job.channel]!.stream_idle_timeout_sec! * 1000,
+          streamIdleTimeoutMs: (typeof savedStreamIdleTimeout === 'number' ? savedStreamIdleTimeout : ruleStreamTimeout) === undefined ? undefined
+            : (typeof savedStreamIdleTimeout === 'number' ? savedStreamIdleTimeout : ruleStreamTimeout)! * 1000,
           writePaths: job.write_paths, logPaths: { stdout: resolve(this.ledger.ledgerDir, job.job_id, `attempt-${attemptNumber}.stdout.log`),
             stderr: resolve(this.ledger.ledgerDir, job.job_id, `attempt-${attemptNumber}.stderr.log`) }, env,
-          engineBinOverride: override, strictHardSandbox: this.config.strict_hard_sandbox, metadata: job.metadata,
+          engineBinOverride: override, strictHardSandbox: this.config.strict_hard_sandbox,
+          metadata: Object.keys(engineMetadata).length ? engineMetadata : undefined,
           onLog: (entry: Omit<JobLogEntry, 'seq'>) => this.post(async () => {
             await this.ledger.appendLog(job.job_id, entry);
             this.recordLogPreview(job.job_id, entry.text);
@@ -1146,8 +1211,9 @@ export class SadockOrchestrator implements IDaemonClient {
   }
 
   private async freezeChannel(channel: string): Promise<void> {
+    const bucket = this.channelBucket(channel);
     const jobs = [...this.pending].map(id => this.jobs.get(id)).filter((job): job is JobRecord =>
-      job?.channel === channel && job.status === 'queued' && !job.cancel_tombstone);
+      job !== undefined && this.channelBucket(job.channel) === bucket && job.status === 'queued' && !job.cancel_tombstone);
     for (const job of jobs) {
       this.scheduler.removeQueued(job.job_id);
       const frozen = await this.cas(job, 'frozen_by_breaker', {});
@@ -1157,9 +1223,10 @@ export class SadockOrchestrator implements IDaemonClient {
   }
 
   private async thawChannel(channel: string): Promise<void> {
+    const bucket = this.channelBucket(channel);
     for (const id of this.pending) {
       const job = this.jobs.get(id);
-      if (!job || job.channel !== channel || job.status !== 'frozen_by_breaker' || job.cancel_tombstone) continue;
+      if (!job || this.channelBucket(job.channel) !== bucket || job.status !== 'frozen_by_breaker' || job.cancel_tombstone) continue;
       const queued = await this.cas(job, 'queued', {});
       if (queued) this.pending.add(queued.job_id);
     }
@@ -1460,13 +1527,16 @@ export class SadockOrchestrator implements IDaemonClient {
     for (const channel of this.breaker.listChannels()) {
       const snapshot = this.breaker.getSnapshot(channel);
       if (snapshot.state !== 'open' || snapshot.cooldown_until_ms === undefined) continue;
-      const waiting = [...this.pending].map(id => this.jobs.get(id)).find(job => job?.channel === channel && job.status === 'frozen_by_breaker');
+      const bucket = this.channelBucket(channel);
+      const waiting = [...this.pending].map(id => this.jobs.get(id)).find(job => job !== undefined &&
+        this.channelBucket(job.channel) === bucket && job.status === 'frozen_by_breaker');
       if (!waiting) continue;
       this.arm(waiting, Math.max(0, snapshot.cooldown_until_ms - this.clock.nowMs()), async () => {
         if (this.breaker.getState(channel) !== 'open') { await this.thawChannel(channel); return; }
         // Poking scheduler admission is what lets the breaker enter half-open when its
         // implementation advances cooldown in tryAcquireExecution/getState.
-        const probe = [...this.pending].map(id => this.jobs.get(id)).find(job => job?.channel === channel && job.status === 'frozen_by_breaker');
+        const probe = [...this.pending].map(id => this.jobs.get(id)).find(job => job !== undefined &&
+          this.channelBucket(job.channel) === bucket && job.status === 'frozen_by_breaker');
         if (!probe) return;
         this.breaker.canAdmitNewDispatch(channel);
         if (this.breaker.getState(channel) === 'half_open') await this.thawChannel(channel);

@@ -1,3 +1,5 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import {
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
@@ -44,6 +46,9 @@ export * from './setup/index.js';
 export interface CreateSadockOrchestratorOptions {
   homeDir?: string;
   homePaths?: HomePaths;
+  dshHomeDir?: string;
+  codexHomeDir?: string;
+  runCodexConformanceOnProbe?: boolean;
   clock?: IClock;
   daemonInfo?: DaemonInfo | (() => DaemonInfo);
   drivers?:
@@ -94,6 +99,11 @@ export function createSadockOrchestrator(
       options.drivers ??
       createDefaultEngineDrivers({
         homeDir: homePaths.homeDir,
+        dshHomeDir: options.dshHomeDir ?? process.env['DSH_HOME'] ?? join(homedir(), '.dsh'),
+        codexHomeDir: options.codexHomeDir ?? process.env['CODEX_HOME'] ?? join(homedir(), '.codex'),
+        ...(options.runCodexConformanceOnProbe !== undefined
+          ? { runCodexConformanceOnProbe: options.runCodexConformanceOnProbe }
+          : {}),
         clock,
       }),
     computeRequestFingerprint: options.requestFingerprintFn ?? computeRequestFingerprint,

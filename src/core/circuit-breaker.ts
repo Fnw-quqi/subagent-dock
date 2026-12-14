@@ -13,25 +13,7 @@ import {
 } from '../shared/index.js';
 import type { SadockErrorCode } from '../shared/index.js';
 import { clearTimeout, setTimeout } from 'node:timers';
-
-function findChannelRule(
-  channel: string,
-  rules: Readonly<Record<string, ChannelRule>>,
-): ChannelRule | undefined {
-  const exact = rules[channel];
-  if (exact !== undefined) return exact;
-  let longestPrefix = -1;
-  let result: ChannelRule | undefined;
-  for (const [pattern, rule] of Object.entries(rules)) {
-    if (!pattern.endsWith('*') || pattern.indexOf('*') !== pattern.length - 1) continue;
-    const prefix = pattern.slice(0, -1);
-    if (channel.startsWith(prefix) && prefix.length > longestPrefix) {
-      result = rule;
-      longestPrefix = prefix.length;
-    }
-  }
-  return result;
-}
+import { matchChannelRuleEntry } from './slot-scheduler.js';
 
 class DefaultClock implements IClock {
   nowMs(): number { return Date.now(); }
@@ -139,7 +121,7 @@ export class ChannelCircuitBreaker implements IChannelCircuitBreaker {
       state.failuresByCode.set(code, events);
     }
 
-    const threshold = findChannelRule(channel, this.rules)?.breaker_threshold ?? DEFAULT_BREAKER_THRESHOLD;
+    const threshold = matchChannelRuleEntry(channel, this.rules)?.rule.breaker_threshold ?? DEFAULT_BREAKER_THRESHOLD;
     if (events.length < threshold) return { state: state.state, newly_opened: false };
 
     state.state = 'open';
@@ -181,14 +163,15 @@ export class ChannelCircuitBreaker implements IChannelCircuitBreaker {
   }
 
   private getOrCreate(channel: string): MutableChannelState {
-    let state = this.channels.get(channel);
+    const bucket = matchChannelRuleEntry(channel, this.rules)?.key ?? channel;
+    let state = this.channels.get(bucket);
     if (state === undefined) {
       state = {
         state: 'closed',
         failuresByCode: new Map(),
         cooldownMs: this.baseCooldownMs(channel),
       };
-      this.channels.set(channel, state);
+      this.channels.set(bucket, state);
     }
     return state;
   }
@@ -209,7 +192,7 @@ export class ChannelCircuitBreaker implements IChannelCircuitBreaker {
   }
 
   private pruneFailures(channel: string, state: MutableChannelState): void {
-    const windowMs = (findChannelRule(channel, this.rules)?.breaker_window_sec ??
+    const windowMs = (matchChannelRuleEntry(channel, this.rules)?.rule.breaker_window_sec ??
       DEFAULT_BREAKER_WINDOW_MS / 1000) * 1000;
     const cutoff = this.clock.nowMs() - windowMs;
     for (const [code, events] of state.failuresByCode) {
@@ -220,7 +203,7 @@ export class ChannelCircuitBreaker implements IChannelCircuitBreaker {
   }
 
   private baseCooldownMs(channel: string): number {
-    const configured = findChannelRule(channel, this.rules)?.breaker_cooldown_sec;
+    const configured = matchChannelRuleEntry(channel, this.rules)?.rule.breaker_cooldown_sec;
     return configured === undefined ? DEFAULT_BREAKER_COOLDOWN_MS : configured * 1000;
   }
 }

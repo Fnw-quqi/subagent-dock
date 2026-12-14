@@ -76,9 +76,81 @@ function* candidates(engine: EngineKind, options: BinaryDiscoveryOptions): Gener
   }
 }
 
-function probeVersion(path: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+function versionToken(value: string): string | undefined {
+  return /(?:^|[^\d])((?:v)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?:$|[^\w.-])/.exec(value)?.[1];
+}
+
+/** Codex reports `codex-cli 0.177.4`; callers need the semantic version only. */
+export function normalizeEngineVersion(engine: EngineKind, value: string): string {
+  const trimmed = value.trim();
+  if (engine !== 'codex') return trimmed;
+  const token = versionToken(trimmed);
+  if (token) return token.replace(/^v(?=\d)/, '');
+  return trimmed.replace(/^codex-cli\s+/i, '').trim();
+}
+
+interface Semver {
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+  readonly prerelease: readonly (number | string)[];
+}
+
+function parseSemver(value: string | undefined): Semver | undefined {
+  const token = value === undefined ? undefined : versionToken(value);
+  if (!token) return undefined;
+  const normalized = token.replace(/^v(?=\d)/, '');
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(normalized);
+  if (!match) return undefined;
+  const prerelease = match[4] === undefined
+    ? []
+    : match[4].split('.').map((part) => /^\d+$/.test(part) ? Number(part) : part);
+  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]), prerelease };
+}
+
+function compareParsedSemver(left: Semver, right: Semver): number {
+  for (const [a, b] of [[left.major, right.major], [left.minor, right.minor], [left.patch, right.patch]] as const) {
+    if (a !== b) return a > b ? 1 : -1;
+  }
+  if (left.prerelease.length === 0 && right.prerelease.length > 0) return 1;
+  if (left.prerelease.length > 0 && right.prerelease.length === 0) return -1;
+  for (let i = 0; i < Math.max(left.prerelease.length, right.prerelease.length); i += 1) {
+    const a = left.prerelease[i];
+    const b = right.prerelease[i];
+    if (a === undefined && b === undefined) continue;
+    if (a === undefined) return -1;
+    if (b === undefined) return 1;
+    if (a === b) continue;
+    if (typeof a === 'number' && typeof b === 'string') return -1;
+    if (typeof a === 'string' && typeof b === 'number') return 1;
+    return a > b ? 1 : -1;
+  }
+  return 0;
+}
+
+/** Compare semantic versions embedded in CLI banners, including prerelease ordering. */
+export function compareSemver(left: string | undefined, right: string | undefined): number {
+  const a = parseSemver(left);
+  const b = parseSemver(right);
+  if (!a || !b) return 0;
+  return compareParsedSemver(a, b);
+}
+
+/** Pick the highest known semantic version while preserving input order for ties/unknowns. */
+export function selectHighestSemver<T extends { readonly version?: string | undefined }>(items: readonly T[]): T | undefined {
+  if (items.length === 0) return undefined;
+  const known = items.filter((item) => parseSemver(item.version) !== undefined);
+  if (known.length === 0) return items[0];
+  let best = known[0]!;
+  for (const item of known.slice(1)) {
+    if (compareSemver(item.version, best.version) > 0) best = item;
+  }
+  return best;
+}
+
+function probeVersion(path: string, env: NodeJS.ProcessEnv, engine: EngineKind, platform: NodeJS.Platform): Promise<string | undefined> {
   return new Promise((resolveVersion) => {
-    const detached = process.platform !== 'win32';
+    const detached = platform !== 'win32';
     const child = crossSpawn(path, ['--version'], {
       env, detached, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -107,37 +179,72 @@ function probeVersion(path: string, env: NodeJS.ProcessEnv): Promise<string | un
     child.once('close', (code) => {
       clearTimeout(timer);
       const line = (stdout || stderr).split(/[\r\n]/).map((part) => part.trim()).find(Boolean);
-      resolveVersion(code === 0 ? line : undefined);
+      resolveVersion(code === 0 && line ? normalizeEngineVersion(engine, line) : undefined);
     });
   });
+}
+
+async function inspectCandidate(
+  candidate: Candidate,
+  engine: EngineKind,
+  options: BinaryDiscoveryOptions,
+  windows: boolean,
+  platform: NodeJS.Platform,
+): Promise<DiscoveredBinaryInfo | undefined> {
+  let mtime: number;
+  try {
+    const file = await stat(candidate.path);
+    if (!file.isFile()) return undefined;
+    await access(candidate.path, windows ? constants.F_OK : constants.X_OK);
+    mtime = file.mtimeMs;
+  } catch {
+    return undefined;
+  }
+  const version = options.probeVersion === false
+    ? undefined
+    : await probeVersion(candidate.path, options.env ?? process.env, engine, platform).catch(() => undefined);
+  return {
+    engine, available: true, source: candidate.source, readonly_tier: 1,
+    resolved_bin: candidate.path, binary_mtime_ms: mtime,
+    ...(version ? { version } : {}),
+  };
 }
 
 export async function discoverEngineBinary(
   engine: EngineKind,
   options: BinaryDiscoveryOptions = {},
 ): Promise<DiscoveredBinaryInfo> {
+  const platform = options.platform ?? process.platform;
   const windows = (options.platform ?? process.platform) === 'win32';
   const seen = new Set<string>();
-  for (const { path, source } of candidates(engine, options)) {
-    if (seen.has(path)) continue;
-    seen.add(path);
-    let mtime: number;
-    try {
-      const file = await stat(path);
-      if (!file.isFile()) continue;
-      await access(path, windows ? constants.F_OK : constants.X_OK);
-      mtime = file.mtimeMs;
-    } catch {
-      continue; // A stale override must not hide a valid lower-priority installation.
+  const uniqueCandidates: Candidate[] = [];
+  for (const candidate of candidates(engine, options)) {
+    if (seen.has(candidate.path)) continue;
+    seen.add(candidate.path);
+    uniqueCandidates.push(candidate);
+  }
+
+  if (engine === 'dsh' && platform === 'darwin') {
+    // Explicit env/config overrides remain authoritative. Only an absent/invalid explicit
+    // candidate falls through to the PATH-vs-App-Bundle semantic-version comparison.
+    for (const candidate of uniqueCandidates) {
+      if (candidate.source !== 'env' && candidate.source !== 'config') continue;
+      const found = await inspectCandidate(candidate, engine, options, windows, platform);
+      if (found) return found;
     }
-    const version = options.probeVersion === false
-      ? undefined
-      : await probeVersion(path, options.env ?? process.env).catch(() => undefined);
-    return {
-      engine, available: true, source, readonly_tier: 1,
-      resolved_bin: path, binary_mtime_ms: mtime,
-      ...(version ? { version } : {}),
-    };
+    const discovered: DiscoveredBinaryInfo[] = [];
+    for (const candidate of uniqueCandidates) {
+      if (candidate.source !== 'path' && candidate.source !== 'bundle') continue;
+      const found = await inspectCandidate(candidate, engine, options, windows, platform);
+      if (found) discovered.push(found);
+    }
+    const preferred = selectHighestSemver(discovered);
+    if (preferred) return preferred;
+  } else {
+    for (const candidate of uniqueCandidates) {
+      const found = await inspectCandidate(candidate, engine, options, windows, platform);
+      if (found) return found;
+    }
   }
   return { engine, available: false, source: 'missing', readonly_tier: 1 };
 }

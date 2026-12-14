@@ -95,6 +95,8 @@ export type ListModelsResponse = Infer<typeof ListModelsOutputSchema>;
 export type CompletionManifestSpec = Infer<typeof CompletionManifestSpecSchema>;
 export type DispatchTaskInput = Infer<typeof PublicDispatchTaskInputSchema>;
 export type InternalDispatchTaskInput = Infer<typeof InternalDispatchTaskInputSchema>;
+/** Admission and fingerprinting use the captured text, never a path to re-read. */
+export type ResolvedDispatchTaskInput = Omit<InternalDispatchTaskInput, 'prompt' | 'prompt_file'> & { prompt: string };
 export type ValidateRequest = Infer<typeof ValidateInputSchema>;
 export type ValidateTaskVerdict = Infer<typeof ValidateTaskVerdictSchema>;
 export type ValidateResponse = Infer<typeof ValidateOutputSchema>;
@@ -136,4 +138,3 @@ export type AuthExchangeRequest = Infer<typeof AuthExchangeRequestSchema>;
 export type AuthExchangeResponse = Infer<typeof AuthExchangeResponseSchema>;
 export type HealthzResponse = Infer<typeof HealthzResponseSchema>;
 export type HomePaths = Infer<typeof HomePathsSchema>;
-

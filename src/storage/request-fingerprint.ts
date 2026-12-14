@@ -12,6 +12,8 @@ const INTENT_FIELDS = [
   'session_id',
   'reasoning_effort',
   'timeout_sec',
+  'stream_idle_timeout_sec',
+  'allow_non_whitelisted',
   'auto_resume',
   'write_paths',
   'completion_manifest',
@@ -60,8 +62,9 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(canonical);
 }
 
-/** Deterministic sha256 over user-intent fields. Ignores idempotency_key and metadata. */
+/** Hash resolved prompt text, not its source path, idempotency_key or metadata. */
 export const computeRequestFingerprint: RequestFingerprintFn = (task) => {
+  if (task.prompt === undefined) throw new TypeError('Resolve prompt_file before fingerprinting');
   const picked: Record<string, unknown> = {};
   for (const key of INTENT_FIELDS) {
     const value = task[key];

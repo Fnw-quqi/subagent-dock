@@ -953,3 +953,27 @@ test('Regression: real DSH v4 slash events (turn/start, tool/call, turn/end) and
   assert.equal(bad.terminator_found, false);
   assert.equal(bad.side_effect_evidence.kind, 'none');
 });
+
+test('Regression: DSH v4 assistant text content blocks form finalAnswer without affecting tool counts', async () => {
+  const frame = compressWithChecksum(encodeJsonl([
+    { type: 'session', version: 4, id: 'session-array-content' },
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    {
+      type: 'assistant/message',
+      seq: 2,
+      data: { message: { role: 'assistant', content: [
+        { type: 'text', text: 'Chunk one ' },
+        { type: 'reasoning', text: 'not part of the answer' },
+        { type: 'tool_use', name: 'read_file' },
+        { type: 'text', text: 'chunk two.' },
+      ] } },
+    },
+    { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]));
+  const result = await verifyDshZstdArchiveBuffer(frame);
+  assert.equal(result.verified, true);
+  assert.equal(result.session_id, 'session-array-content');
+  assert.equal(result.final_answer, 'Chunk one chunk two.');
+  assert.equal(result.tool_call_count, 1);
+  assert.equal(result.checksum_verified, true);
+});

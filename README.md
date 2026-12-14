@@ -227,6 +227,7 @@ sadock uninstall --host=all
 ## 版本路线图
 
 - **`v0.1.0`（当前正式版）**：macOS + Windows 单后台守护大脑、自研轻量 `codex exec` + DSH `headless` 双发动机、6 大正交 MCP 工具、单 Actor CAS 容错状态机与 `.zstd` 多帧 XXH64 门禁、双语 AGY `ui://` 侧边栏 + 本机 Web GUI（实时监控轻控制 + 安全可视化设置）、`sadock setup` / `uninstall` 三端保格式安全接入。
+- **`v0.1.x`（近期体验与稳定性优化）**：为 `sadock config probe --verify-sandbox` 增加可选 `--codex-model <slug>` 参数（及低推理强度/轻量探针模型策略），避免默认模型遇到上游临时满载（`Selected model is at capacity`）时导致 Codex 双轮只读沙箱体检超时而无法写入 `engine-probes.json` 缓存；同步在看板设置页补充沙箱认证缓存状态展示与一键复检入口。
 - **`v0.2`（多 CLI 生态扩展）**：在四大隔离护栏（禁用上游 `SessionManager`、仅用根导出符号、坚持 `sadock` 自有 `write_paths` 互斥准入、强制校验 `thread.id === requested_session_id`）下引入 [`@enderfga/claw-orchestrator`](https://github.com/Enderfga/claw-orchestrator)（MIT），扩展可选 `codex app-server`、AGY CLI 以及 Claude Code / OpenCode / Grok 等更多编码 CLI；复用同一单文件前端推进 Codex 桌面端与 DSH Cordis 原生侧边栏壳，并支持按配置开启进阶工具组。
 
 完整的状态机转移表、错误码规范、架构论证与安全边界详见 [docs/PRD.md](./docs/PRD.md)。

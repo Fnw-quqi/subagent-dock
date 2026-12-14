@@ -164,7 +164,7 @@ function truncateInline(value: string, maxChars: number = MAX_TEXT_SNIPPET_CHARS
 
 function formatEngineProbeLine(engine: EngineProbeInfo): string {
   const status = engine.available ? 'available' : 'unavailable';
-  const version = engine.version ? ` v${engine.version}` : '';
+  const version = engine.version ? ` ${/^\d/.test(engine.version) ? `v${engine.version}` : engine.version}` : '';
   const err = engine.error ? ` (${truncateInline(engine.error, 120)})` : '';
   return `- ${engine.engine}: ${status}${version} [${engine.source}, T${engine.readonly_tier}]${err}`;
 }

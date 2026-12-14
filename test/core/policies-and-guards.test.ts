@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { AntiRecursionGuard } from '../../src/core/anti-recursion.js';
 import { ChannelCircuitBreaker } from '../../src/core/circuit-breaker.js';
 import { CompletionManifestVerifier } from '../../src/core/manifest-verifier.js';
-import { TwoLevelSlotScheduler } from '../../src/core/slot-scheduler.js';
+import { matchChannelRule, TwoLevelSlotScheduler } from '../../src/core/slot-scheduler.js';
 import {
   DEFAULT_BREAKER_COOLDOWN_MS,
   DEFAULT_BREAKER_WINDOW_MS,
@@ -23,6 +23,8 @@ import {
 
 const FRAGILE_GLOB = 'fragile-relay/*';
 const FRAGILE_CHANNEL = 'fragile-relay/grok';
+const DEEP_CHANNEL_A = 'provider-responses/fragile-relay/grok-4.7';
+const DEEP_CHANNEL_B = 'provider-responses/fragile-relay/grok-4.7-build-fast';
 const EXACT_CHANNEL = 'fragile-relay/exact';
 const WILD_CHANNEL = 'fragile-relay/wild';
 const HEALTHY_A = 'openai/gpt';
@@ -137,6 +139,39 @@ async function writeJson(path: string, value: unknown): Promise<void> {
 }
 
 describe('TwoLevelSlotScheduler', () => {
+  it('matches path-segment suffix rules and shares their in-flight cap across model channels', () => {
+    const scheduler = new TwoLevelSlotScheduler();
+    scheduler.configure(12, {
+      'fragile-relay/*': { max_concurrent: 3 },
+      'provider-responses/fragile-relay/*': { max_concurrent: 2 },
+      [DEEP_CHANNEL_A]: { max_concurrent: 1 },
+    });
+
+    assert.deepEqual(matchChannelRule(DEEP_CHANNEL_A, {
+      'fragile-relay/*': { max_concurrent: 3 },
+      'provider-responses/fragile-relay/*': { max_concurrent: 2 },
+      [DEEP_CHANNEL_A]: { max_concurrent: 1 },
+    }), { max_concurrent: 1 }, 'exact rules outrank wildcards');
+    assert.deepEqual(matchChannelRule(DEEP_CHANNEL_B, {
+      'fragile-relay/*': { max_concurrent: 3 },
+      'provider-responses/fragile-relay/*': { max_concurrent: 2 },
+    }), { max_concurrent: 2 }, 'the longest matching segment rule wins');
+    assert.equal(scheduler.resolveChannelCap(DEEP_CHANNEL_B), 2);
+
+    // Remove the exact override so both model aliases share the same deepest bucket.
+    scheduler.configure(12, { 'provider-responses/fragile-relay/*': { max_concurrent: 1 } });
+    scheduler.enqueue('grok-a-1', DEEP_CHANNEL_A);
+    scheduler.enqueue('grok-a-2', DEEP_CHANNEL_A);
+    scheduler.enqueue('grok-b-1', DEEP_CHANNEL_B);
+    const firstWave = scheduler.drainEligible();
+    assert.equal(firstWave.length, 1);
+    assert.equal(scheduler.getChannelCounts(DEEP_CHANNEL_A).active, 1);
+    assert.equal(scheduler.getChannelCounts(DEEP_CHANNEL_B).active, 1);
+    assert.equal(scheduler.getChannelCounts(DEEP_CHANNEL_B).queued, 1);
+    assert.equal(scheduler.releaseActive(firstWave[0]!.jobId), true);
+    assert.equal(scheduler.drainEligible().length, 1);
+  });
+
   it('prefers an exact channel cap over the fragile-relay/* wildcard', () => {
     const scheduler = new TwoLevelSlotScheduler();
     scheduler.configure(12, {
@@ -237,6 +272,30 @@ describe('TwoLevelSlotScheduler', () => {
 });
 
 describe('ChannelCircuitBreaker', () => {
+  it('shares hard-error counts, open state, cooldown, and half-open probe by wildcard rule bucket', () => {
+    const clock = new VirtualClock();
+    const breaker = new ChannelCircuitBreaker(clock);
+    breaker.configure({ 'fragile-relay/*': { breaker_threshold: 2, breaker_cooldown_sec: 10 } });
+
+    assert.equal(breaker.recordBreakerFailure(DEEP_CHANNEL_A, 'job-a', 'AUTH').state, 'closed');
+    assert.equal(breaker.getSnapshot(DEEP_CHANNEL_B).recent_hard_errors, 1);
+    const trip = breaker.recordBreakerFailure(DEEP_CHANNEL_B, 'job-b', 'AUTH');
+    assert.deepEqual([trip.newly_opened, trip.state], [true, 'open']);
+    assert.equal(breaker.getState(DEEP_CHANNEL_A), 'open');
+    assert.equal(breaker.getState(DEEP_CHANNEL_B), 'open');
+    assert.equal(breaker.getSnapshot(DEEP_CHANNEL_A).cooldown_until_ms, 10_000);
+    assert.equal(breaker.tryAcquireExecution(DEEP_CHANNEL_A, 'too-early'), false);
+
+    clock.elapse(10_000);
+    assert.equal(breaker.getState(DEEP_CHANNEL_B), 'half_open');
+    assert.equal(breaker.tryAcquireExecution(DEEP_CHANNEL_B, 'probe'), true);
+    assert.equal(breaker.tryAcquireExecution(DEEP_CHANNEL_A, 'second-probe'), false);
+    assert.equal(breaker.getSnapshot(DEEP_CHANNEL_A).active_probe_job_id, 'probe');
+    assert.equal(breaker.recordSuccess(DEEP_CHANNEL_B, 'probe'), 'closed');
+    assert.equal(breaker.getState(DEEP_CHANNEL_A), 'closed');
+    assert.equal(breaker.getSnapshot(DEEP_CHANNEL_A).recent_hard_errors, 0);
+  });
+
   it('counts repeated AUTH or QUOTA from one job_id only once and does not open', () => {
     const breaker = new ChannelCircuitBreaker(new VirtualClock());
     for (const code of ['AUTH', 'QUOTA'] as const) {

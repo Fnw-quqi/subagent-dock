@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { homedir } from 'node:os';
 import type { EngineKind, IClock, IEngineDriver } from '../shared/index.js';
 import { DefaultBinaryDiscovery } from './binary-discovery.js';
 import { CodexSandboxConformanceProber } from './codex-conformance.js';
@@ -21,6 +22,7 @@ export * from './dsh-driver.js';
 export interface CreateDefaultEngineDriversOptions {
   readonly homeDir?: string | undefined;
   readonly dshHomeDir?: string | undefined;
+  readonly codexHomeDir?: string | undefined;
   readonly clock?: IClock | undefined;
   readonly binaryDiscovery?: IBinaryDiscovery | undefined;
   readonly processRunner?: IProcessRunner | undefined;
@@ -34,8 +36,11 @@ export function createDefaultEngineDrivers(
   const binaryDiscovery = options.binaryDiscovery ?? new DefaultBinaryDiscovery();
   const processRunner = options.processRunner ?? new CrossPlatformProcessRunner();
   const zstdVerifier = options.zstdVerifier ?? new DshZstdArchiveVerifier();
+  const dshHomeDir = options.dshHomeDir ?? process.env['DSH_HOME'] ?? join(homedir(), '.dsh');
+  const codexHomeDir = options.codexHomeDir ?? process.env['CODEX_HOME'] ?? join(homedir(), '.codex');
   const conformanceProber = new CodexSandboxConformanceProber({
     processRunner,
+    codexHomeDir,
     ...(options.homeDir !== undefined
       ? { cacheFilePath: join(options.homeDir, 'engine-probes.json') }
       : {}),
@@ -47,8 +52,9 @@ export function createDefaultEngineDrivers(
       binaryDiscovery,
       processRunner,
       conformanceProber,
+      codexHomeDir,
       runConformanceOnProbe: options.runCodexConformanceOnProbe ?? false,
     }),
-    dsh: new DshHeadlessDriver(binaryDiscovery, processRunner, zstdVerifier, options.dshHomeDir),
+    dsh: new DshHeadlessDriver(binaryDiscovery, processRunner, zstdVerifier, dshHomeDir),
   };
 }
