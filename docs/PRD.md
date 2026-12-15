@@ -213,8 +213,8 @@ Core invariants:
 ## 5. Dual-Mode Dashboard GUI & Security Boundaries
 
 ### 5.1 Single Frontend, Dual Transport Adapters
-One self-contained HTML bundle (zero external CDNs, CSP-compliant, no `localStorage`, no reliance on window `teardown` hooks) switches transport automatically:
-- **AGY `ui://` Sidebar (`aux_pane` with `hideFloatingComposer: true` + `global`)**: Uses `@modelcontextprotocol/ext-apps` `postMessage` to call `app_*` tools via **single-flight incremental polling** (1.5s active / 5s idle, strictly 1 request in flight) + cursor-paginated `app_job_logs`.
+One self-contained HTML bundle (`< 1.5 MiB`, zero external CDNs, CSP-compliant `default-src 'none'`, no `localStorage`/`cookie`, no reliance on window `teardown` hooks) built on **React 19 + `shadcn/ui` (`@radix-ui/*`) + Tailwind CSS v4 + `lucide-react`** (see [docs/UI_REDESIGN.md](./UI_REDESIGN.md)) switches transport automatically:
+- **AGY `ui://` Sidebar (`aux_pane` with `hideFloatingComposer: true` + `global`)**: Uses `@modelcontextprotocol/ext-apps` `postMessage` to call `app_*` tools via **single-flight incremental polling** (1.5s active / 5s idle, strictly 1 request in flight, merging job deltas by `job_id`) + cursor-paginated `app_job_logs`.
 - **Local Web GUI (`http://127.0.0.1:<port>/`)**: Same-origin HTTP API + **SSE live stream** (automatic fallback to single-flight polling on disconnect).
 
 ### 5.2 Local Web Security Hardening
@@ -223,9 +223,12 @@ One self-contained HTML bundle (zero external CDNs, CSP-compliant, no `localStor
 3. **Memory Bearer + Strict Host/Origin Validation on Every Endpoint (No Loopback Cookies)**: Loopback cookies are avoided because browsers share them across ports on `127.0.0.1`. **All** HTTP endpoints except `GET /` (static shell), `GET /healthz` (returns only `{ ok, version }`), and `POST /auth/exchange` (authenticated instead by a single-use 60-second launch code + exact `Host`/`Origin` validation) require the memory-held `X-Sadock-Token` — this explicitly includes **read** APIs (snapshot, job logs, prompts, `final_answer`, config view), since these carry user code and prompts and any local process can reach loopback. SSE uses short-lived single-use tickets minted by an authenticated request. Every request must present exact `Host: 127.0.0.1:<port>` (DNS-rebinding defense); requests carrying an `Origin` header must match `http://127.0.0.1:<port>` exactly, and `Origin: null` (sandboxed iframes, `file://`, some redirects) is **always rejected**. Responses set `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, a strict CSP, and no CORS headers. The daemon token file (§6.1) is readable only by the current user.
 4. **Optimistic Config Locking**: All config writes require monotonic `config_version` to prevent AGY sidebar and browser tabs from silently overwriting each other.
 
-### 5.3 Core Views (`v0.1`)
-- **Live Monitor (Monitor + Light Control)**: Responsive narrow-sidebar cards / wide-screen table showing the 12-slot bar, channel health lights (Healthy / Cooldown / Half-Open / Open), token/duration summary, per-job step/backoff countdown, read-only tier badges, cursor log drawer & modified-file list; supports one-click cancel single/all, manual retry of failed shards, and breaker reset (dispatch remains in chat).
-- **Visual Settings (Zero-YAML Editing)**: Backed by atomic `~/.subagent-dock/config.yaml` with backups and explicit save confirmation — engine probe status, grouped model allowlist checkboxes, channel concurrency/idle-timeout/breaker/fallback rules, and global defaults (slots, resume caps, strict sandbox toggle, language, ledger retention).
+### 5.3 Core Views (`v0.1.x` Powertools-Aligned 4-Tab Architecture)
+Full visual & interaction specification lives in [docs/UI_REDESIGN.md](./UI_REDESIGN.md):
+- **Overview (`概览`)**: `1040px` centered breathing layout (fluid in narrow `aux_pane`), time-window pill selector, 3 KPI cards with SVG sparkline trends, switchable (`Tasks` / `Tokens` / `Duration`) activity heatmap, Model & Channel health timeline, and active running/waiting job spotlight.
+- **Job Events (`任务事件`)**: Pill search & Radix `Select` filter bar, borderless high-density table (responsive card list in narrow `aux_pane`), one-click cancel single/all & manual retry, and a right slide-over `shadcn Sheet` inspector drawer (4 tabs: Output & Diagnosis, Live Logs, Attempt Evidence Trail, Modified Files with native AGY `toggle-aux-pane` preview).
+- **Channels & Engines (`通道与引擎`)**: Read-only DSH/Codex binary discovery & sandbox tier cards (`Tier 1/2/3`) with async re-probe, plus real-time channel concurrency utilization & 3-state circuit-breaker matrix with one-click reset.
+- **Visual Settings (`设置`)**: Backed by atomic `~/.subagent-dock/config.yaml` with secondary sub-tabs (`General & Appearance`, `Model Allowlist`, `Channels & Breakers`, `Resilience & Daemon`), cross-tab instant search, flat row-based `Switch`/`Select`/`Slider` controls with debounced optimistic-locked auto-save, and persisted `ui` theme + streaming glow (`beam`) palette & live preview.
 
 ---
 

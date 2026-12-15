@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { Document, isMap, isScalar, isSeq, parseDocument, YAMLSeq, type YAMLMap } from 'yaml';
 import type { EngineAttemptContext, EngineAttemptOutcome, EngineModelCatalog, IEngineDriver, RunningAttemptHandle } from '../shared/contracts.js';
 import { createSadockError, type SadockErrorCode } from '../shared/errors.js';
@@ -79,6 +79,7 @@ export class DshHeadlessDriver implements IEngineDriver {
     const binary = binaryPathOf(await this.binaryDiscovery.discover('dsh', { binOverride: ctx.engineBinOverride })) ?? ctx.engineBinOverride;
     if (binary === undefined) throw createSadockError('ENGINE_UNAVAILABLE', 'dsh binary path was not discovered');
     const state = createDshStreamState();
+    if (isAbsolute(ctx.cwd)) state.cwd = ctx.cwd;
     const patchPath = await this.writeAttemptPatch(binary, ctx);
     const onLine = (stream: 'stdout' | 'stderr', line: string): void => {
       parseDshJsonLine(state, line);
@@ -117,7 +118,8 @@ export class DshHeadlessDriver implements IEngineDriver {
       const verified = archive?.verified === true && archiveSessionMatches;
       const answer = state.final_answer ?? (verified ? archive?.final_answer : undefined) ?? (state.draft_answer.trim() || undefined);
       const raw = [state.error_text, exit.stderrTail].filter(Boolean).join('\n') || exit.stdoutTail;
-      const modified = [...new Set([...state.modified_files, ...(verified ? archive?.modified_files ?? [] : [])])];
+      const normalizeFile = (p: string): string => (isAbsolute(p) || !state.cwd ? p : resolve(state.cwd, p));
+      const modified = [...new Set([...state.modified_files, ...(verified ? archive?.modified_files ?? [] : [])].map(normalizeFile))];
       const evidence: SideEffectEvidence = archive !== undefined && !verified
         ? { kind: 'none', tool_call_count: Math.max(state.tool_call_count, archive.tool_call_count), stream_complete: false }
         : archive !== undefined && verified

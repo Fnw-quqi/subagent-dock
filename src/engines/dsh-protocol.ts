@@ -1,3 +1,4 @@
+import { isAbsolute, resolve } from 'node:path';
 import { parseDocument } from 'yaml';
 import type { DiscoveredModelDescriptor, EngineModelCatalog } from '../shared/contracts.js';
 import type { SadockErrorCode } from '../shared/errors.js';
@@ -204,16 +205,20 @@ export function parseDshDumpConfig(yamlText: string, desktopPatchYaml?: string):
 }
 
 export interface DshErrorClassification { code: SadockErrorCode; engine_code?: string; overload_exhausted_reason?: string }
-/** Most specific cause first; the named group captures the engine's own error token. */
+/** Most specific cause first; the named group captures the engine's own error token.
+ * Note: DSH wraps provider/adapter failures under outer code `PI_AI_ERROR` without retrying internally,
+ * so transient stream drops, 503/capacity overloads, and upstream_error messages must be matched BEFORE
+ * the fallback `pi_ai_error` hard-stop rule. */
 const ERROR_RULES: readonly (readonly [SadockErrorCode, RegExp])[] = [
   ['INVALID_REQUEST', /\b(?<ec>(?:unknown|unrecogni[sz]ed|unexpected|unsupported)[ _-]+(?:option|argument|flag)s?|invalid_request|too many arguments|missing required argument)\b/i],
-  ['QUOTA', /(?<ec>余额|额度|\b(?:insufficient[ _-](?:quota|balance)|quota[ _-]exceeded|exceeded (?:your |the )?(?:current )?quota|out of quota|quota|balance|billing)\b)/i],
+  ['QUOTA', /(?<ec>余额|额度|\b(?:insufficient[ _-](?:quota|balance|credits?)|quota[ _-]exceeded|exceeded (?:your |the )?(?:current )?quota|out of quota|credit balance|payment required|quota|balance|billing)\b)/i],
   ['AUTH', /\b(?<ec>401|auth|auth_unavailable|invalid_api_key|invalid api key|unauthori[sz]ed|unauthenticated|authentication_error|authentication required|not logged in|login required)\b/i],
-  ['JOB_TIMEOUT', /\b(?<ec>stream[ _-]idle[ _-]timeout|job_timeout|timeout)\b/i],
+  ['PI_AI_ERROR', /\b(?<ec>spent on reasoning|thinking exhausted|max[_-]tokens|max output tokens|context[_ -]length[_ -]exceeded|maximum context length|output (?:was )?truncated)\b/i],
+  ['JOB_TIMEOUT', /\b(?<ec>stream[ _-]idle[ _-]timeout|job_timeout|timed?[ _-]out|timeout)\b/i],
   ['RATE_LIMIT', /\b(?<ec>429|rate_limit_exceeded|rate_limit(?:ed)?|rate limit(?:ed)?|ratelimit(?:ed)?|too many requests)\b/i],
-  ['OVERLOAD', /\b(?<ec>503|overload(?:ed|ing)?|server_is_overloaded|service unavailable|server busy)\b/i],
-  ['TRANSPORT', /\b(?<ec>transport|econnreset|unexpected eof|unexpected end of (?:json|stream|input)|socket hang up|epipe|econnrefused|enotfound|fetch failed)\b/i],
-  ['PI_AI_ERROR', /\b(?<ec>spent on reasoning|thinking exhausted|max[_-]tokens|max output tokens|output (?:was )?truncated)\b/i],
+  ['OVERLOAD', /\b(?<ec>503|overload(?:ed|ing)?|server_is_overloaded|service (?:temporarily )?unavailable|temporarily unavailable|at capacity|model is currently overloaded|server (?:is )?busy)\b/i],
+  ['TRANSPORT', /\b(?<ec>transport|(?:upstream )?(?:response )?stream (?:was )?interrupted|connection (?:was )?(?:lost|closed|reset|aborted|dropped)|malformed server-sent event|sse (?:stream )?(?:error|interrupted)|econnreset|unexpected eof|unexpected end of (?:json|stream|input)|socket hang up|epipe|econnrefused|enotfound|enetunreach|ehostunreach|fetch failed|network error)\b/i],
+  ['SERVER', /\b(?<ec>upstream_error|server_error|internal server error|bad gateway|gateway timeout|500|502|504)\b/i],
   ['CWD_MISMATCH', /\b(?<ec>cwd_mismatch|cwd mismatch|working directory mismatch|directory mismatch)\b/i],
   ['IMAGE_OFFLOAD_REQUIRED', /\b(?<ec>image_offload_required|image offload(?: required)?|offload required|image not supported)\b/i],
   ['SESSION_BUSY', /\b(?<ec>session_busy|session (?:is )?busy|session_locked|session (?:is )?locked|locked by another|session in use)\b/i],
@@ -244,10 +249,49 @@ const TOOL_DONE = /^(?:completed?|done|finished|ended|result|output)$/;
 const FAILED = /^(?:(?:stream|session|run|turn|fatal|engine|pi)?(?:error|failed|failure|aborted)|fatal)$/;
 const EDIT_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit', 'applypatch', 'patch', 'createfile', 'updatefile', 'editfile', 'writefile']);
 const PATH_KEYS = ['archivepath', 'archive', 'zstdpath', 'sessionarchive', 'archivefile', 'eventspath', 'eventsfile', 'eventlog', 'transcriptpath', 'sessionpath', 'jsonlpath'];
+const APPLY_PATCH_HEADER_RE = /^\*\*\*\s+(?:(?:Add|Update|Delete)\s+File|Move\s+to):\s+(.+?)\s*$/gm;
+const APPLY_PATCH_RESULT_BANNER = 'Updated the following files:';
+const APPLY_PATCH_RESULT_LINE_RE = /^[MADRCU]\s+(.+?)\s*$/;
+
+export function isDshEditToolName(rawName: unknown): boolean {
+  return EDIT_TOOLS.has(norm(rawName));
+}
+
+export function normalizeModifiedPath(rawPath: string | undefined, cwd?: string | undefined): string | undefined {
+  const trimmed = str(rawPath);
+  if (trimmed === undefined || trimmed === '.') return undefined;
+  if (isAbsolute(trimmed)) return trimmed;
+  return cwd ? resolve(cwd, trimmed) : trimmed;
+}
+
+/** Extracts target paths from DSH `apply_patch` input (`*** Update File: ...`) or its completion summary banner. */
+export function extractApplyPatchPaths(rawText: unknown, cwd?: string | undefined): string[] {
+  if (typeof rawText !== 'string' || rawText.length === 0) return [];
+  const out: string[] = [];
+  const push = (candidate: string | undefined): void => {
+    const normalized = normalizeModifiedPath(candidate, cwd);
+    if (normalized !== undefined && !out.includes(normalized)) out.push(normalized);
+  };
+  if (rawText.includes('*** ')) {
+    for (const match of rawText.matchAll(APPLY_PATCH_HEADER_RE)) push(match[1]);
+  }
+  const bannerIdx = rawText.indexOf(APPLY_PATCH_RESULT_BANNER);
+  if (bannerIdx >= 0) {
+    const tail = rawText.slice(bannerIdx + APPLY_PATCH_RESULT_BANNER.length);
+    for (const rawLine of tail.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      const lineMatch = APPLY_PATCH_RESULT_LINE_RE.exec(trimmed);
+      if (!lineMatch) break;
+      push(lineMatch[1]);
+    }
+  }
+  return out;
+}
 
 /** Mutable accumulator for one `dsh --json` attempt. */
 export interface DshStreamState {
-  session_id?: string; archive_path?: string; events_path?: string;
+  session_id?: string; cwd?: string; archive_path?: string; events_path?: string;
   tool_call_count: number; final_answer?: string; draft_answer: string; modified_files: string[];
   usage?: TokenUsageSummary; progress_made: boolean; stream_complete: boolean; turn_started?: boolean;
   final_reason?: string; error_code?: string; error_text?: string;
@@ -288,6 +332,10 @@ export function parseDshJsonLine(state: DshStreamState, line: string): DshStream
   const terminal = TERMINAL.has(type) || (type === 'status' && phase === 'turnend') || pick(view, 'streamcomplete') === true;
   const sessionId = pick(view, 'sessionid', 'session') || (type === 'session' ? view.id : undefined);
   if (isValidDshSessionId(sessionId)) state.session_id ??= sessionId;
+  if (type === 'session') {
+    const sessionCwd = str(pick(view, 'cwd', 'workdir', 'workingdirectory'));
+    if (sessionCwd !== undefined && isAbsolute(sessionCwd)) state.cwd ??= sessionCwd;
+  }
   if (phase === 'turnstart' || phase === 'stepstart') state.turn_started = true;
   for (const key of PATH_KEYS) {
     const value = str(pick(view, key));
@@ -298,12 +346,28 @@ export function parseDshJsonLine(state: DshStreamState, line: string): DshStream
   if (typeof reported === 'number' && reported > state.tool_call_count) state.tool_call_count = reported;
   if (TOOL_START.test(type) && !TOOL_DONE.test(norm(pick(view, 'status', 'state', 'phase')))) state.tool_call_count += 1;
   const args = pick(view, 'arguments', 'input', 'args');
-  const filePath = str(pick(view, 'path', 'filepath', 'filename', 'target')) ?? (isRec(args) ? str(pick(args, 'path', 'filepath')) : undefined);
-  const tool = norm(pick(view, 'toolname', 'tool'));
+  const parsedArgs: unknown = typeof args === 'string' && args.trim().startsWith('{')
+    ? (() => { try { return JSON.parse(args); } catch { return args; } })()
+    : args;
+  const filePath = str(pick(view, 'path', 'filepath', 'filename', 'target'))
+    ?? (isRec(parsedArgs) ? str(pick(parsedArgs, 'path', 'filepath', 'filename', 'target')) : undefined);
+  const tool = norm(pick(view, 'toolname', 'tool', 'name'));
   const edited = EDIT_TOOLS.has(tool) || EDIT_TOOLS.has(type) || (/file|path/.test(type) && /modif|chang|edit|writ|creat|delet|sav|updat/.test(type));
+  const patchTexts: unknown[] = [];
+  if (edited) {
+    if (typeof parsedArgs === 'string') patchTexts.push(parsedArgs);
+    else if (isRec(parsedArgs)) patchTexts.push(pick(parsedArgs, 'patchtext', 'patch', 'diff', 'input', 'edits'));
+  }
+  if (type === 'toolresult') patchTexts.push(pick(view, 'result', 'output', 'text', 'content'));
+  const patchFiles = patchTexts.flatMap((raw) => extractApplyPatchPaths(raw, state.cwd));
   const listed = pick(view, 'modifiedfiles', 'modifiedpaths', 'changedfiles', 'editedfiles', 'writtenfiles');
-  for (const file of [...(Array.isArray(listed) ? listed : []), ...(edited && filePath !== undefined ? [filePath] : [])]) {
-    const path = str(file);
+  for (const file of [
+    ...(Array.isArray(listed) ? listed : []),
+    ...(edited && filePath !== undefined ? [filePath] : []),
+    ...patchFiles,
+  ]) {
+    const rawStr = typeof file === 'string' ? file : isRec(file) ? str(pick(file, 'path', 'filepath')) : undefined;
+    const path = normalizeModifiedPath(rawStr, state.cwd);
     if (path !== undefined && !state.modified_files.includes(path)) state.modified_files.push(path);
   }
   if (state.tool_call_count > 0 || state.modified_files.length > 0 || phase === 'stepend') state.progress_made = true;

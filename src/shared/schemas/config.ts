@@ -12,6 +12,29 @@ import {
 
 export const UiLanguageSchema = z.enum(['zh-CN', 'en']);
 export const CodexTransportModeSchema = z.enum(['exec', 'app-server']);
+export const UiThemePreferenceSchema = z.enum(['system', 'light', 'dark']);
+export const UiBeamPaletteSchema = z.enum(['gemini', 'aurora', 'vivid', 'neon', 'theme', 'amber']);
+
+export const DEFAULT_UI_PREFERENCES = {
+  theme: 'system' as const,
+  beam_enabled: true,
+  beam_palette: 'gemini' as const,
+  beam_speed: 1,
+};
+
+export const UiPreferencesSchema = z.object({
+  theme: UiThemePreferenceSchema,
+  beam_enabled: z.boolean(),
+  beam_palette: UiBeamPaletteSchema,
+  beam_speed: z.number().min(0.5).max(2),
+}).strict();
+
+export const UiPreferencesPatchSchema = z.object({
+  theme: UiThemePreferenceSchema.optional(),
+  beam_enabled: z.boolean().optional(),
+  beam_palette: UiBeamPaletteSchema.optional(),
+  beam_speed: z.number().min(0.5).max(2).optional(),
+}).strict();
 
 export const ChannelKeySchema = NonEmptyStringSchema.refine(
   (k) => k !== '__proto__' && k !== 'constructor' && k !== 'prototype',
@@ -51,6 +74,8 @@ export const UiSafeConfigSchema = z.object({
   max_nesting_depth: NonNegativeIntSchema,
   strict_hard_sandbox: z.boolean(),
   ledger_retention_days: PositiveIntSchema,
+  default_timeout_sec: PositiveIntSchema.max(86_400).optional(),
+  default_stream_idle_timeout_sec: PositiveIntSchema.min(10).max(3_600).optional(),
   daemon: z.object({
     preferred_port: PortSchema,
     idle_shutdown_ms: PositiveIntSchema,
@@ -65,6 +90,7 @@ export const UiSafeConfigSchema = z.object({
   }).strict(),
   channels: z.record(ChannelKeySchema, ChannelRuleSchema),
   allowlist: z.array(ModelAllowlistEntrySchema),
+  ui: UiPreferencesSchema.optional(),
 }).strict();
 
 export const SadockConfigSchema = UiSafeConfigSchema.extend({
@@ -78,6 +104,7 @@ export const UiSafeConfigPatchSchema = UiSafeConfigSchema.omit({ config_version:
     daemon: UiSafeConfigSchema.shape.daemon.partial().optional(),
     codex: UiSafeConfigSchema.shape.codex.partial().optional(),
     auto_resume: UiSafeConfigSchema.shape.auto_resume.partial().optional(),
+    ui: UiPreferencesPatchSchema.optional(),
   })
   .strict();
 

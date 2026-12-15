@@ -65,6 +65,8 @@ export interface CreateSadockOrchestratorOptions {
   requestFingerprintFn?: RequestFingerprintFn;
   isProcessAlive?: ProcessLivenessProbe;
   allowMockEngine?: boolean;
+  launchStaggerMs?: { readonly min: number; readonly max: number } | false;
+  random?: () => number;
 }
 
 export function createSadockOrchestrator(
@@ -111,6 +113,8 @@ export function createSadockOrchestrator(
     daemonInfo: options.daemonInfo ?? defaultDaemonInfo,
     clock,
     ...(options.allowMockEngine !== undefined ? { allowMockEngine: options.allowMockEngine } : {}),
+    ...(options.launchStaggerMs !== undefined ? { launchStaggerMs: options.launchStaggerMs } : {}),
+    ...(options.random !== undefined ? { random: options.random } : {}),
   });
 
   return { orchestrator, homePaths };

@@ -1,4 +1,5 @@
 import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
+import { z } from 'zod/v4';
 import {
   UI_DAEMON_TOKEN_HEADER,
   type AppConfigView,
@@ -154,9 +155,20 @@ abstract class DashboardTransportBase {
   probeEngines(): Promise<AppProbeEnginesResponse> { return this.invoke<AppProbeEnginesResponse>('app_probe_engines', {}); }
 }
 
+function toFileUri(filePath: string): string {
+  const trimmed = filePath.trim();
+  if (trimmed.startsWith('file://')) return trimmed;
+  const normalized = trimmed.replaceAll('\\', '/');
+  return normalized.startsWith('/') ? `file://${encodeURI(normalized)}` : `file:///${encodeURI(normalized)}`;
+}
+
 function applyContext(context: ReturnType<App['getHostContext']>): void {
   if (!context || typeof document === 'undefined') return;
-  if (context.theme) applyDocumentTheme(context.theme);
+  if (context.theme) {
+    document.documentElement.dataset.hostTheme = context.theme;
+    applyDocumentTheme(context.theme);
+    window.dispatchEvent(new CustomEvent('sadock:host-theme', { detail: context.theme }));
+  }
   if (context.styles?.variables) applyHostStyleVariables(context.styles.variables);
   if (context.styles?.css?.fonts) applyHostFonts(context.styles.css.fonts);
 }
@@ -195,6 +207,26 @@ export class AgyMcpDashboardTransport extends DashboardTransportBase implements 
   }
 
   async submitLaunchCode(_code: string): Promise<void> { /* The host authenticates the app. */ }
+
+  async openWorkspaceFile(filePath: string): Promise<boolean> {
+    if (!this.app || !filePath.trim()) return false;
+    const requester = this.app as unknown as {
+      request?: (req: unknown, schema: unknown) => Promise<{ isError?: boolean }>;
+    };
+    if (typeof requester.request !== 'function') return false;
+    try {
+      const result = await requester.request(
+        {
+          method: 'com.google.antigravity/toggle-aux-pane',
+          params: { tabType: 'fileView', uri: toFileUri(filePath) },
+        },
+        z.object({ isError: z.boolean().optional() }).passthrough(),
+      );
+      return result?.isError !== true;
+    } catch {
+      return false;
+    }
+  }
 
   protected async invoke<T>(name: ToolName, args: Payload): Promise<T> {
     if (!this.app) throw new DashboardTransportError('TRANSPORT', 'MCP app is not connected');

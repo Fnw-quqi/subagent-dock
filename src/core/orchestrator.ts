@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { lstat, open, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { matchChannelRuleEntry } from './slot-scheduler.js';
+import { SystemClock, matchChannelRuleEntry } from './slot-scheduler.js';
 import {
   AppJobActionInputSchema, AppJobLogsInputSchema, AppProbeEnginesInputSchema,
   AppSaveConfigInputSchema, AppSnapshotInputSchema, DashboardInputSchema,
@@ -10,7 +10,9 @@ import {
   InternalWaitRequestSchema, ListModelsInputSchema, PublicDispatchTaskInputSchema,
   ValidateInputSchema, WaitInputSchema, parseUiSafeConfigPatch,
   DASHBOARD_RESOURCE_URI, DEFAULT_BREAKER_COOLDOWN_MS, DEFAULT_CONTENTION_RETRY_DELAY_MS,
-  DEFAULT_DAEMON_HOST, DEFAULT_MAX_BATCH_ITEMS, ERROR_TAXONOMY, HOST_WAIT_CEILINGS_SEC,
+  DEFAULT_DAEMON_HOST, DEFAULT_JOB_TIMEOUT_SEC, DEFAULT_LAUNCH_STAGGER_MAX_MS,
+  DEFAULT_LAUNCH_STAGGER_MIN_MS, DEFAULT_MAX_BATCH_ITEMS, DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
+  ERROR_TAXONOMY, HOST_WAIT_CEILINGS_SEC,
   MAX_BACKOFF_R_BUDGET_MS, MAX_DASHBOARD_PAYLOAD_BYTES, MAX_STRUCTURED_CONTENT_BYTES,
   SadockError, arePathsOverlapping, canEnterBackoffR, createSadockError, isTerminalStatus,
   type AppConfigView, type AppJobActionRequest, type AppJobActionResponse,
@@ -47,6 +49,10 @@ export interface SadockOrchestratorOptions {
   daemonInfo: DaemonInfo | (() => DaemonInfo);
   clock?: IClock;
   allowMockEngine?: boolean;
+  /** FIFO stagger range (ms) between consecutive subprocess launches; defaults to 150-250ms on wall clock. */
+  launchStaggerMs?: { readonly min: number; readonly max: number } | false;
+  /** Optional PRNG in [0, 1) used for deterministic launch-stagger jitter in tests. */
+  random?: () => number;
 }
 
 type Task = InternalDispatchTaskInput;
@@ -178,10 +184,24 @@ export class SadockOrchestrator implements IDaemonClient {
   private readonly listeners = new Set<(event: OrchestratorChangeEvent) => void>();
   private readonly previews = new Map<string, string[]>();
   private readonly changedAt = new Map<string, number>();
+  private readonly staggerRange: { readonly min: number; readonly max: number } | undefined;
+  private readonly rng: () => number;
+  private nextLaunchAllowedAtMs = 0;
+  private staggerTimer: TimerHandle | undefined;
   private version = 0;
 
   constructor(private readonly options: SadockOrchestratorOptions) {
     this.clock = options.clock ?? systemClock;
+    this.rng = options.random ?? Math.random;
+    const isWallClock = options.clock === undefined || options.clock instanceof SystemClock;
+    const rawStagger = options.launchStaggerMs ?? (
+      isWallClock
+        ? { min: DEFAULT_LAUNCH_STAGGER_MIN_MS, max: DEFAULT_LAUNCH_STAGGER_MAX_MS }
+        : false
+    );
+    this.staggerRange = rawStagger && rawStagger.max > 0
+      ? { min: Math.max(0, Math.min(rawStagger.min, rawStagger.max)), max: Math.max(0, rawStagger.max) }
+      : undefined;
     this.ledger = options.ledgerStore;
     this.scheduler = options.scheduler;
     this.breaker = options.breaker;
@@ -463,25 +483,83 @@ export class SadockOrchestrator implements IDaemonClient {
     }
   }
 
+  private findConfiguredFallbackModel(
+    engine: InternalEngineKind,
+    currentChannel: string,
+    currentModel: string,
+    permissionMode: Task['permission_mode'],
+    policy?: FallbackPolicy,
+  ): Model | undefined {
+    if (policy?.enabled === false) return undefined;
+    const ruleFallback = matchChannelRuleEntry(currentChannel, this.config.channels)?.rule.fallback_models;
+    const candidates = policy?.enabled
+      ? (policy.allowed_models ?? ruleFallback ?? [])
+      : (ruleFallback ?? []);
+    if (candidates.length === 0) return undefined;
+
+    const candidateTasks: Array<Pick<Task, 'engine' | 'model' | 'provider'>> = [];
+    for (const entry of this.config.allowlist) {
+      if (!entry.enabled) continue;
+      candidateTasks.push({
+        engine: engine === 'mock' ? 'mock' : entry.engine,
+        model: entry.model,
+        ...(entry.provider !== undefined ? { provider: entry.provider } : {}),
+      });
+    }
+    for (const [discKind, disc] of this.discovery) {
+      if (discKind !== 'mock' && this.config.allowlist.some((item) => item.engine === discKind)) continue;
+      for (const item of disc.catalog.models) {
+        candidateTasks.push({
+          engine: engine === 'mock' ? 'mock' : discKind,
+          model: item.model,
+          ...(item.provider !== undefined ? { provider: item.provider } : {}),
+        });
+      }
+    }
+    // Prefer same-engine fallbacks before cross-engine fallbacks.
+    candidateTasks.sort((a, b) => Number(b.engine === engine) - Number(a.engine === engine));
+
+    for (const rawName of candidates) {
+      const target = rawName.trim();
+      if (!target) continue;
+      for (const item of candidateTasks) {
+        const alternative = this.model(item);
+        const matchesName =
+          alternative.model === target ||
+          alternative.channel === target ||
+          `${alternative.engine}/${alternative.model}` === target;
+        if (!matchesName || alternative.model === currentModel) continue;
+        if (!alternative.available || !alternative.enabled) continue;
+        if (this.breaker.getState(alternative.channel) !== 'closed') continue;
+        if (this.config.strict_hard_sandbox && permissionMode === 'read-only' && alternative.readonly_tier !== 1) continue;
+        return {
+          engine: alternative.engine,
+          ...(alternative.provider === undefined ? {} : { provider: alternative.provider }),
+          model: alternative.model,
+          channel: alternative.channel,
+          readonly_tier: alternative.readonly_tier,
+        };
+      }
+    }
+    return undefined;
+  }
+
   private resolveModel(task: Task, policy?: FallbackPolicy): Model {
     const primary = this.model(task);
     if (!primary.enabled) throw new SadockError('INVALID_REQUEST', `Model not enabled: ${task.model}`);
-    let chosen = primary;
+    let chosen: Model & { available?: boolean } = primary;
     if (!this.breaker.canAdmitNewDispatch(primary.channel)) {
-      const candidates = policy?.enabled ? policy.allowed_models ?? this.config.channels[primary.channel]?.fallback_models ?? [] : [];
-      outer: for (const name of candidates) {
-        for (const entry of this.config.allowlist) {
-          if (!entry.enabled || entry.model !== name) continue;
-          const alternative = this.model({ ...entry, engine: task.engine === 'mock' ? 'mock' : entry.engine });
-          if (!alternative.available || !alternative.enabled || this.breaker.getState(alternative.channel) !== 'closed') continue;
-          if (this.config.strict_hard_sandbox && task.permission_mode === 'read-only' && alternative.readonly_tier !== 1) continue;
-          chosen = alternative;
-          break outer;
-        }
-      }
-      if (chosen === primary) throw new SadockError('CHANNEL_BREAKER_OPEN', `Channel ${primary.channel} is open.`);
+      const fallback = this.findConfiguredFallbackModel(
+        primary.engine,
+        primary.channel,
+        primary.model,
+        task.permission_mode,
+        policy,
+      );
+      if (!fallback) throw new SadockError('CHANNEL_BREAKER_OPEN', `Channel ${primary.channel} is open.`);
+      chosen = { ...fallback, available: true };
     }
-    if (!chosen.available) throw new SadockError('ENGINE_UNAVAILABLE', `Engine unavailable: ${chosen.engine}`);
+    if (chosen.available === false) throw new SadockError('ENGINE_UNAVAILABLE', `Engine unavailable: ${chosen.engine}`);
     this.assertSandbox(task, chosen.readonly_tier);
     const { engine, provider, model, channel, readonly_tier } = chosen;
     return { engine, ...(provider === undefined ? {} : { provider }), model, channel, readonly_tier,
@@ -917,6 +995,46 @@ export class SadockOrchestrator implements IDaemonClient {
     schedule(100);
   }
 
+  private clearStaggerTimer(): void {
+    if (this.staggerTimer) {
+      this.staggerTimer.cancel();
+      this.staggerTimer = undefined;
+    }
+  }
+
+  private sampleStaggerDelayMs(): number {
+    if (!this.staggerRange) return 0;
+    const { min, max } = this.staggerRange;
+    if (max <= min) return min;
+    const r = Math.max(0, Math.min(0.999999, this.rng()));
+    return min + Math.floor(r * (max - min + 1));
+  }
+
+  private armStaggerWakeup(delayMs: number): void {
+    if (this.closing) return;
+    this.clearStaggerTimer();
+    const waitMs = Math.max(1, Math.trunc(delayMs));
+    this.staggerTimer = this.clock.setTimer(waitMs, () => {
+      this.staggerTimer = undefined;
+      this.post(async () => {
+        await this.pump();
+      });
+    });
+  }
+
+  private hasEligibleWaitingSlot(): boolean {
+    const summary = this.scheduler.getSlotSummary();
+    if (summary.queued <= 0 || summary.active >= summary.max) return false;
+    for (const id of this.pending) {
+      const job = this.jobs.get(id);
+      if (!job || job.status !== 'queued' || job.cancel_tombstone) continue;
+      if (this.breaker.getState(job.channel) === 'open') continue;
+      const counts = this.scheduler.getChannelCounts(job.channel);
+      if (counts.active < counts.max_concurrent) return true;
+    }
+    return false;
+  }
+
   private async pump(): Promise<void> {
     if (this.closing) return;
     const queuedChannels = new Set([...this.pending].map(id => this.jobs.get(id))
@@ -926,6 +1044,53 @@ export class SadockOrchestrator implements IDaemonClient {
       const job = this.jobs.get(id);
       if (job?.status === 'queued' && !this.scheduler.isQueued(id)) this.scheduler.enqueue(id, job.channel);
     }
+
+    if (this.staggerRange !== undefined) {
+      const now = this.clock.nowMs();
+      if (now < this.nextLaunchAllowedAtMs) {
+        if (this.hasEligibleWaitingSlot()) {
+          this.armStaggerWakeup(this.nextLaunchAllowedAtMs - now);
+        }
+        return;
+      }
+      for (;;) {
+        let pickedOne = false;
+        const slots = this.scheduler.drainEligible((id, channel) => {
+          if (pickedOne) return false;
+          const state = this.breaker.getState(channel);
+          if (state === 'open') return false;
+          const job = this.jobs.get(id);
+          if (job?.status === 'queued' && !job.cancel_tombstone) {
+            pickedOne = true;
+            return true;
+          }
+          return false;
+        });
+        if (slots.length === 0) break;
+        const slot = slots[0]!;
+        const job = this.jobs.get(slot.jobId);
+        if (!job || job.status !== 'queued' || job.cancel_tombstone) {
+          this.scheduler.releaseActive(slot.jobId);
+          continue;
+        }
+        if (!this.breaker.tryAcquireExecution(job.channel, job.job_id)) {
+          this.scheduler.releaseActive(job.job_id);
+          if (this.breaker.getState(job.channel) === 'open') await this.freezeChannel(job.channel);
+          continue;
+        }
+        await this.start(job);
+        const jitter = this.sampleStaggerDelayMs();
+        if (jitter > 0) {
+          this.nextLaunchAllowedAtMs = this.clock.nowMs() + jitter;
+          if (this.hasEligibleWaitingSlot()) {
+            this.armStaggerWakeup(jitter);
+          }
+        }
+        return;
+      }
+      return;
+    }
+
     const slots = this.scheduler.drainEligible((id, channel) => {
       const state = this.breaker.getState(channel);
       if (state === 'open') return false;
@@ -974,13 +1139,19 @@ export class SadockOrchestrator implements IDaemonClient {
         const env = { ...child.env, ...(job.engine === 'mock' ? {} : override ? { [job.engine === 'dsh' ? 'DSH_BIN' : 'CODEX_BIN']: override } : {}) };
         const { [STREAM_IDLE_TIMEOUT_METADATA_KEY]: savedStreamIdleTimeout, ...engineMetadata } = job.metadata ?? {};
         const ruleStreamTimeout = matchChannelRuleEntry(job.channel, this.config.channels)?.rule.stream_idle_timeout_sec;
+        const effectiveTimeoutSec =
+          job.timeout_sec ?? this.config.default_timeout_sec ?? DEFAULT_JOB_TIMEOUT_SEC;
+        const effectiveStreamIdleSec =
+          (typeof savedStreamIdleTimeout === 'number' ? savedStreamIdleTimeout : undefined) ??
+          ruleStreamTimeout ??
+          this.config.default_stream_idle_timeout_sec ??
+          DEFAULT_STREAM_IDLE_TIMEOUT_SEC;
         const context = omitUndefined({
           jobId: job.job_id, batchId: job.batch_id, attempt: attemptNumber, engine: job.engine, model: job.model,
           provider: job.provider, channel: job.channel, prompt, cwd: job.cwd, permissionMode: job.permission_mode,
           readonlyTier: job.readonly_tier, sessionId: job.session_id, reasoningEffort: job.reasoning_effort,
-          timeoutMs: job.timeout_sec === undefined ? undefined : job.timeout_sec * 1000,
-          streamIdleTimeoutMs: (typeof savedStreamIdleTimeout === 'number' ? savedStreamIdleTimeout : ruleStreamTimeout) === undefined ? undefined
-            : (typeof savedStreamIdleTimeout === 'number' ? savedStreamIdleTimeout : ruleStreamTimeout)! * 1000,
+          timeoutMs: effectiveTimeoutSec * 1000,
+          streamIdleTimeoutMs: effectiveStreamIdleSec * 1000,
           writePaths: job.write_paths, logPaths: { stdout: resolve(this.ledger.ledgerDir, job.job_id, `attempt-${attemptNumber}.stdout.log`),
             stderr: resolve(this.ledger.ledgerDir, job.job_id, `attempt-${attemptNumber}.stderr.log`) }, env,
           engineBinOverride: override, strictHardSandbox: this.config.strict_hard_sandbox,
@@ -1196,7 +1367,33 @@ export class SadockOrchestrator implements IDaemonClient {
         route.retry === 'contention' ? 'session_busy' : route.retry === 'backoff_r' ? 'throttle_backoff' : attempt.reason };
     const nextAttempts = [...job.attempts.slice(0, -1), retryAttempt];
     const terminal = route.to === 'failed';
-    const next = await this.cas(job, route.to, { ...modelFields, attempts: nextAttempts,
+    const canSwitchFallback =
+      !terminal &&
+      !orphan &&
+      code === 'OVERLOAD' &&
+      !outcome.progress_made &&
+      this.canRetryWithoutSession(job, outcome.side_effect_evidence, outcome.overload_exhausted_reason);
+    const runtimeFallback = canSwitchFallback
+      ? this.findConfiguredFallbackModel(
+          job.engine,
+          job.channel,
+          job.model,
+          job.permission_mode,
+          job.fallback_policy,
+        )
+      : undefined;
+    const fallbackPatch: MutablePatch = runtimeFallback
+      ? {
+          engine: runtimeFallback.engine,
+          provider: runtimeFallback.provider,
+          model: runtimeFallback.model,
+          channel: runtimeFallback.channel,
+          readonly_tier: runtimeFallback.readonly_tier,
+          session_id: undefined,
+          fallback_from_model: job.fallback_from_model ?? job.model,
+        }
+      : {};
+    const next = await this.cas(job, route.to, { ...modelFields, ...fallbackPatch, attempts: nextAttempts,
       error_code: terminal ? code : undefined, error_message: terminal ? outcome.error_message ?? code : undefined,
       ended_at: terminal ? end : undefined });
     if (next) {
@@ -1301,13 +1498,40 @@ export class SadockOrchestrator implements IDaemonClient {
     }
   }
 
+  private computeJobDurationMs(job: JobRecord): number | undefined {
+    if (job.started_at !== undefined) {
+      const startMs = Date.parse(job.started_at);
+      const endMs = job.ended_at !== undefined ? Date.parse(job.ended_at) : this.clock.nowMs();
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+        return Math.trunc(endMs - startMs);
+      }
+    }
+    let attemptTotal = 0;
+    let hasAttemptDuration = false;
+    for (const attempt of job.attempts) {
+      if (typeof attempt.duration_ms === 'number' && Number.isFinite(attempt.duration_ms)) {
+        attemptTotal += attempt.duration_ms;
+        hasAttemptDuration = true;
+      }
+    }
+    return hasAttemptDuration ? Math.trunc(attemptTotal) : undefined;
+  }
+
   private summary(job: JobRecord, replayed = false): JobSummaryView {
     const preview = this.previews.get(job.job_id);
+    const hasUsage = job.usage !== undefined && (
+      job.usage.total_tokens !== undefined ||
+      job.usage.input_tokens !== undefined ||
+      job.usage.output_tokens !== undefined
+    );
     const out = omitUndefined({
       job_id: job.job_id, batch_id: job.batch_id, idempotency_key: job.idempotency_key, name: job.name, channel: job.channel,
       model: job.model, engine: job.engine === 'mock' ? 'dsh' as const : job.engine, provider: job.provider,
       permission_mode: job.permission_mode, readonly_tier: job.readonly_tier, status: job.status,
       state_version: job.state_version, attempts_count: job.attempts.length,
+      duration_ms: this.computeJobDurationMs(job),
+      created_at: job.created_at, started_at: job.started_at, ended_at: job.ended_at,
+      usage: hasUsage ? job.usage : undefined,
       error_code: job.error_code, error_message: job.error_message, session_id: job.session_id, final_answer: job.final_answer,
       preview_lines: preview && preview.length > 0 ? [...preview] : undefined,
     }) as JobSummaryView;
@@ -1550,6 +1774,7 @@ export class SadockOrchestrator implements IDaemonClient {
     this.shutdownPromise = (async () => {
       await this.init();
       this.closing = true;
+      this.clearStaggerTimer();
       for (const set of this.timers.values()) for (const timer of set) timer.cancel();
       this.timers.clear();
       for (const timer of this.adoptedPolls.values()) timer.cancel();

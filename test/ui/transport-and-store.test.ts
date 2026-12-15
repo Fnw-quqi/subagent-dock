@@ -7,13 +7,16 @@ import {
   stripLaunchCodeFromLocation,
 } from '../../src/ui/client/transport.js';
 import {
+  UI_AUTOSAVE_DEBOUNCE_MS,
   UI_MAX_LOG_ENTRIES,
   type AppConfigView,
   type AppJobLogsRequest,
   type AppJobLogsResponse,
+  type AppSaveConfigRequest,
   type AppSnapshot,
   type IDashboardTransport,
   type JobLogEntry,
+  type JobSummaryView,
   type LiveStreamEvent,
   type UiSafeConfig,
 } from '../../src/ui/client/types.js';
@@ -31,6 +34,46 @@ const snapshot = (version = 1): AppSnapshot => ({
   jobs: [],
   slots: { active: 0, queued: 0 },
 } as unknown as AppSnapshot);
+
+function jobSummary(
+  jobId: string,
+  status: JobSummaryView['status'],
+  stateVersion = 1,
+): JobSummaryView {
+  return {
+    job_id: jobId,
+    batch_id: 'batch-1',
+    idempotency_key: `idem-${jobId}`,
+    name: jobId,
+    channel: 'dsh',
+    model: 'mock-model',
+    engine: 'dsh',
+    status,
+    attempts_count: 1,
+    permission_mode: 'read-only',
+    readonly_tier: 1,
+    state_version: stateVersion,
+  };
+}
+
+function snapshotWithJobs(
+  version: number,
+  jobs: readonly JobSummaryView[],
+  totalJobs: number,
+): AppSnapshot {
+  return {
+    snapshot_version: version,
+    jobs,
+    slots: { active: 1, queued: 0 },
+    totals: {
+      total_jobs: totalJobs,
+      succeeded: jobs.filter((job) => job.status === 'succeeded').length,
+      failed: jobs.filter((job) => job.status === 'failed').length,
+      cancelled: jobs.filter((job) => job.status === 'cancelled').length,
+      running: jobs.filter((job) => job.status === 'running').length,
+    },
+  } as unknown as AppSnapshot;
+}
 
 class MemoryEventSource {
   readonly listeners = new Map<string, (event: Event) => void>();
@@ -268,6 +311,57 @@ test('DashboardStore strictly single-flights app_snapshot and coalesces concurre
   store.stop();
 });
 
+test('incremental snapshot deltas merge by job_id and never wipe historical jobs on an empty delta', async () => {
+  const requestedSince: Array<number | undefined> = [];
+  const responses: AppSnapshot[] = [
+    snapshotWithJobs(1, [jobSummary('job-a', 'succeeded'), jobSummary('job-b', 'running')], 2),
+    snapshotWithJobs(1, [], 2),
+    snapshotWithJobs(2, [jobSummary('job-b', 'succeeded', 2)], 2),
+  ];
+  const transport = fakeTransport({
+    fetchSnapshot: async (sinceVersion?: number) => {
+      requestedSince.push(sinceVersion);
+      const next = responses[requestedSince.length - 1];
+      assert.ok(next, 'snapshot polled more times than the fixture provides');
+      return next;
+    },
+  });
+  const store = new DashboardStore(transport);
+
+  await store.refreshSnapshotNow();
+  assert.equal(store.getState().snapshot?.snapshot_version, 1);
+  assert.equal(store.getState().snapshot?.jobs.length, 2);
+  assert.equal(store.getState().snapshot?.totals.total_jobs, 2);
+
+  await store.refreshSnapshotNow();
+  assert.equal(requestedSince[1], 1, 'second poll must be incremental, asking for changes since v1');
+  assert.equal(store.getState().snapshot?.snapshot_version, 1);
+  assert.deepEqual(
+    store.getState().snapshot?.jobs.map(({ job_id }) => job_id),
+    ['job-a', 'job-b'],
+  );
+  assert.equal(
+    store.getState().snapshot?.jobs.length,
+    2,
+    'an empty incremental delta must never wipe the historical job list',
+  );
+
+  await store.refreshSnapshotNow();
+  assert.equal(requestedSince[2], 1, 'third poll keeps asking for changes since v1');
+  const mergedJobs: readonly JobSummaryView[] = store.getState().snapshot?.jobs ?? [];
+  assert.deepEqual(mergedJobs.map(({ job_id }) => job_id), ['job-a', 'job-b']);
+  assert.equal(
+    mergedJobs.find(({ job_id }) => job_id === 'job-a')?.status,
+    'succeeded',
+    'untouched jobs must be preserved across incremental merges',
+  );
+  const updatedJob = mergedJobs.find(({ job_id }) => job_id === 'job-b');
+  assert.equal(updatedJob?.status, 'succeeded');
+  assert.equal(updatedJob?.state_version, 2);
+  assert.deepEqual(requestedSince, [undefined, 1, 1]);
+  store.stop();
+});
+
 const logEntry = (seq: number, label = `seq-${seq}`): JobLogEntry => ({ seq, text: label } as unknown as JobLogEntry);
 
 function logsResponse(entries: readonly JobLogEntry[], nextCursor: number, hasMore = true): AppJobLogsResponse {
@@ -312,7 +406,7 @@ test('job log cursor pages merge by ascending seq, deduplicate and stay capped a
   store.stop();
 });
 
-function config(version: number, maxConcurrent: number): UiSafeConfig {
+function config(version: number, maxConcurrent: number, ui?: UiSafeConfig['ui']): UiSafeConfig {
   return {
     config_version: version,
     language: 'zh-CN',
@@ -325,6 +419,7 @@ function config(version: number, maxConcurrent: number): UiSafeConfig {
     auto_resume: {},
     channels: {},
     allowlist: [],
+    ...(ui ? { ui } : {}),
   } as unknown as UiSafeConfig;
 }
 
@@ -357,5 +452,123 @@ test('409 CONFIG_VERSION_CONFLICT preserves the draft until explicit conflict re
   assert.equal(store.getState().configDraft?.global_max_concurrent, 4);
   assert.equal(store.getState().configDirty, false);
   assert.equal(store.getState().configConflict, null);
+  store.stop();
+});
+
+interface FakeTimer {
+  readonly callback: () => void;
+  readonly delay: number;
+}
+
+/** Deterministic timer harness so no test waits on a real 350 ms debounce. */
+function fakeTimers() {
+  let nextId = 1;
+  const pending = new Map<number, FakeTimer>();
+  const scheduled: number[] = [];
+  const cleared: number[] = [];
+
+  return {
+    pending,
+    scheduled,
+    cleared,
+    setTimeout: (callback: () => void, delay: number) => {
+      const id = nextId;
+      nextId += 1;
+      pending.set(id, { callback, delay });
+      scheduled.push(id);
+      return id as unknown as ReturnType<typeof globalThis.setTimeout>;
+    },
+    clearTimeout: (timer: ReturnType<typeof globalThis.setTimeout>) => {
+      const id = timer as unknown as number;
+      cleared.push(id);
+      pending.delete(id);
+    },
+    drain: (): FakeTimer[] => {
+      const due = [...pending.values()];
+      pending.clear();
+      return due;
+    },
+  };
+}
+
+async function waitFor(predicate: () => boolean, label: string): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (predicate()) return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  assert.fail(`timed out waiting for ${label}`);
+}
+
+test('loadConfig syncs ui preferences and rapid patchConfigImmediate edits coalesce into one debounced ui save', async () => {
+  const timers = fakeTimers();
+  const initialUi = {
+    theme: 'dark' as const,
+    beam_enabled: false,
+    beam_palette: 'neon' as const,
+    beam_speed: 1.75,
+  };
+  const original = config(1, 2, { ...initialUi });
+  const saveRequests: AppSaveConfigRequest[] = [];
+  const transport = fakeTransport({
+    fetchConfig: async () => ({ config: original, engines: [] } as unknown as AppConfigView),
+    saveConfig: async (request) => {
+      saveRequests.push(request);
+      return {
+        config: {
+          ...original,
+          config_version: 2,
+          ui: {
+            theme: request.patch.ui?.theme ?? initialUi.theme,
+            beam_enabled: request.patch.ui?.beam_enabled ?? initialUi.beam_enabled,
+            beam_palette: request.patch.ui?.beam_palette ?? initialUi.beam_palette,
+            beam_speed: request.patch.ui?.beam_speed ?? initialUi.beam_speed,
+          },
+        },
+      };
+    },
+  });
+  const store = new DashboardStore(transport, {
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+
+  await store.loadConfig();
+  assert.equal(store.getState().theme, 'dark');
+  assert.equal(store.getState().beamEnabled, false);
+  assert.equal(store.getState().beamPalette, 'neon');
+  assert.equal(store.getState().beamSpeed, 1.75);
+  assert.equal(store.getState().autoSaveStatus, 'idle');
+
+  const edits: Array<(draft: UiSafeConfig) => UiSafeConfig> = [
+    (draft) => ({ ...draft, ui: { ...(draft.ui ?? initialUi), theme: 'light' } }),
+    (draft) => ({ ...draft, ui: { ...(draft.ui ?? initialUi), beam_enabled: true } }),
+    (draft) => ({ ...draft, ui: { ...(draft.ui ?? initialUi), beam_palette: 'aurora' } }),
+    (draft) => ({ ...draft, ui: { ...(draft.ui ?? initialUi), beam_speed: 1.5 } }),
+  ];
+  for (const edit of edits) store.patchConfigImmediate(edit);
+
+  assert.equal(timers.pending.size, 1, 'rapid edits must leave exactly one live debounce timer');
+  assert.equal(timers.scheduled.length, edits.length);
+  assert.equal(timers.cleared.length, edits.length - 1);
+  assert.deepEqual([...timers.pending.values()].map(({ delay }) => delay), [UI_AUTOSAVE_DEBOUNCE_MS]);
+  assert.equal(saveRequests.length, 0, 'nothing may be persisted before the debounce elapses');
+
+  for (const { callback } of timers.drain()) callback();
+  await waitFor(() => saveRequests.length > 0, 'the debounced saveConfig RPC');
+
+  assert.equal(saveRequests.length, 1, 'coalesced edits must issue exactly one saveConfig RPC');
+  const savedRequest = saveRequests[0];
+  assert.ok(savedRequest);
+  assert.equal(savedRequest.config_version, 1);
+  assert.deepEqual(savedRequest.patch, {
+    ui: { theme: 'light', beam_enabled: true, beam_palette: 'aurora', beam_speed: 1.5 },
+  });
+
+  await waitFor(() => store.getState().autoSaveStatus === 'saved', 'autoSaveStatus to become saved');
+  assert.equal(store.getState().autoSaveStatus, 'saved');
+  assert.equal(store.getState().configDirty, false);
+  assert.equal(store.getState().theme, 'light');
+  assert.equal(store.getState().beamEnabled, true);
+  assert.equal(store.getState().configDraft?.config_version, 2);
   store.stop();
 });

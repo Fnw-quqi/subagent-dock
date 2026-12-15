@@ -1,24 +1,35 @@
 import {
+  ALL_BEAM_PALETTES,
+  UI_AUTOSAVE_DEBOUNCE_MS,
   UI_DEFAULT_LOG_LIMIT_BYTES,
   UI_MAX_LOG_ENTRIES,
   UI_POLL_ACTIVE_MS,
   UI_POLL_IDLE_MS,
+  type ActiveDashboardTab,
   type AppConfigView,
   type AppJobActionType,
+  type AppSnapshot,
   type DashboardState,
   type DashboardTab,
   type EngineKind,
   type IDashboardStore,
   type IDashboardTransport,
   type InspectorState,
+  type InspectorSubTab,
   type JobFilterStatus,
   type JobLogEntry,
+  type JobSummaryView,
   type LiveStreamEvent,
+  type OverviewHeatmapMetric,
+  type OverviewTimeWindow,
   type SettingsConflictState,
+  type SettingsSubTab,
   type ThemePreference,
+  type UiBeamPalette,
+  type UiLanguage,
+  type UiPreferences,
   type UiSafeConfig,
   type UiSafeConfigPatch,
-  type UiLanguage,
 } from './types.js';
 import { DashboardTransportError } from './transport.js';
 
@@ -28,6 +39,13 @@ export interface DashboardStoreOptions {
   readonly initialLanguage?: UiLanguage;
   readonly initialTheme?: ThemePreference;
 }
+
+const DEFAULT_UI: UiPreferences = {
+  theme: 'system',
+  beam_enabled: true,
+  beam_palette: 'gemini',
+  beam_speed: 1,
+};
 
 const emptyInspector = (): InspectorState => ({
   jobId: null,
@@ -42,6 +60,32 @@ const emptyInspector = (): InspectorState => ({
 function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+function normalizeTab(tab: DashboardTab): ActiveDashboardTab {
+  return tab === 'monitor' ? 'overview' : tab;
+}
+
+function normalizeUiPrefs(raw: Partial<UiPreferences> | undefined): UiPreferences {
+  const theme: ThemePreference =
+    raw?.theme === 'light' || raw?.theme === 'dark' || raw?.theme === 'system'
+      ? raw.theme
+      : DEFAULT_UI.theme;
+  const beamEnabled = typeof raw?.beam_enabled === 'boolean' ? raw.beam_enabled : DEFAULT_UI.beam_enabled;
+  const beamPalette: UiBeamPalette =
+    raw?.beam_palette && (ALL_BEAM_PALETTES as readonly string[]).includes(raw.beam_palette)
+      ? raw.beam_palette
+      : DEFAULT_UI.beam_palette;
+  const beamSpeed =
+    typeof raw?.beam_speed === 'number' && Number.isFinite(raw.beam_speed)
+      ? Math.max(0.5, Math.min(2, raw.beam_speed))
+      : DEFAULT_UI.beam_speed;
+  return {
+    theme,
+    beam_enabled: beamEnabled,
+    beam_palette: beamPalette,
+    beam_speed: beamSpeed,
+  };
 }
 
 function normalizeAllowlistItem(item: UiSafeConfig['allowlist'][number]): UiSafeConfig['allowlist'][number] {
@@ -72,14 +116,19 @@ function safePatch(config: UiSafeConfig, base?: UiSafeConfig): UiSafeConfigPatch
     max_nesting_depth: config.max_nesting_depth,
     strict_hard_sandbox: config.strict_hard_sandbox,
     ledger_retention_days: config.ledger_retention_days,
+    ...(config.default_timeout_sec !== undefined ? { default_timeout_sec: config.default_timeout_sec } : {}),
+    ...(config.default_stream_idle_timeout_sec !== undefined
+      ? { default_stream_idle_timeout_sec: config.default_stream_idle_timeout_sec }
+      : {}),
     daemon: { ...config.daemon },
     codex: { ...config.codex },
     auto_resume: { ...config.auto_resume },
-    channels: Object.fromEntries(Object.entries(config.channels).map(([name, rule]) => [name, {
+    channels: Object.fromEntries(Object.entries(config.channels ?? {}).map(([name, rule]) => [name, {
       ...rule,
       ...(rule.fallback_models ? { fallback_models: [...rule.fallback_models] } : {}),
     }])),
-    allowlist: config.allowlist.map(normalizeAllowlistItem),
+    allowlist: (config.allowlist ?? []).map(normalizeAllowlistItem),
+    ...(config.ui ? { ui: normalizeUiPrefs(config.ui) } : {}),
   };
   if (!base) return full;
   const diff: Record<string, unknown> = {};
@@ -89,13 +138,16 @@ function safePatch(config: UiSafeConfig, base?: UiSafeConfig): UiSafeConfigPatch
     'max_nesting_depth',
     'strict_hard_sandbox',
     'ledger_retention_days',
+    'default_timeout_sec',
+    'default_stream_idle_timeout_sec',
     'daemon',
     'codex',
     'auto_resume',
     'channels',
     'allowlist',
+    'ui',
   ] as const) {
-    if (JSON.stringify(full[key]) !== JSON.stringify(base[key])) {
+    if (full[key] !== undefined && JSON.stringify(full[key]) !== JSON.stringify(base[key])) {
       diff[key] = full[key];
     }
   }
@@ -118,15 +170,77 @@ function errorDetails(error: unknown): unknown {
   return (error as { readonly details?: unknown }).details;
 }
 
+function jobTimestampMs(job: JobSummaryView): number {
+  const raw = job.created_at ?? job.started_at ?? job.ended_at;
+  if (!raw) return NaN;
+  return Date.parse(raw);
+}
+
+function mergeJobs(
+  existing: readonly JobSummaryView[],
+  incoming: readonly JobSummaryView[],
+): JobSummaryView[] {
+  if (existing.length === 0) return sortJobs(incoming);
+  if (incoming.length === 0) return [...existing];
+  const orderIndex = new Map<string, number>();
+  const byId = new Map<string, JobSummaryView>();
+  existing.forEach((job, index) => {
+    orderIndex.set(job.job_id, index);
+    byId.set(job.job_id, job);
+  });
+  let nextSyntheticOrder = -incoming.length;
+  for (const delta of incoming) {
+    const prev = byId.get(delta.job_id);
+    if (!prev || delta.state_version === undefined || prev.state_version === undefined || delta.state_version >= prev.state_version) {
+      byId.set(delta.job_id, prev ? { ...prev, ...delta } : delta);
+    }
+    if (!orderIndex.has(delta.job_id)) {
+      orderIndex.set(delta.job_id, nextSyntheticOrder++);
+    }
+  }
+  const merged = [...byId.values()];
+  return sortJobs(merged, orderIndex);
+}
+
+function sortJobs(
+  jobs: readonly JobSummaryView[],
+  fallbackOrder?: ReadonlyMap<string, number>,
+): JobSummaryView[] {
+  const copy = [...jobs];
+  const hasTimestamps = copy.some((job) => Number.isFinite(jobTimestampMs(job)));
+  if (!hasTimestamps && !fallbackOrder) return copy;
+  copy.sort((a, b) => {
+    const ta = jobTimestampMs(a);
+    const tb = jobTimestampMs(b);
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+    if (Number.isFinite(tb) && !Number.isFinite(ta)) return 1;
+    if (Number.isFinite(ta) && !Number.isFinite(tb)) return -1;
+    if (fallbackOrder) {
+      return (fallbackOrder.get(a.job_id) ?? 0) - (fallbackOrder.get(b.job_id) ?? 0);
+    }
+    return 0;
+  });
+  return copy;
+}
+
+function daemonSignature(snapshot: AppSnapshot | null | undefined): string | null {
+  const daemon = snapshot?.daemon;
+  if (!daemon || typeof daemon.pid !== 'number') return null;
+  return `${daemon.pid}:${daemon.started_at ?? ''}`;
+}
+
 export class DashboardStore implements IDashboardStore {
   private state: DashboardState;
   private readonly listeners = new Set<(state: DashboardState) => void>();
   private readonly timerSet: NonNullable<DashboardStoreOptions['setTimeout']>;
   private readonly timerClear: NonNullable<DashboardStoreOptions['clearTimeout']>;
   private timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  private autoSaveTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  private pendingAutoSaveAfterInFlight = false;
   private unsubscribeTransport: (() => void) | undefined;
   private inFlightSnapshotCount = 0;
   private pendingSnapshotRefresh = false;
+  private forceFullNextSnapshot = false;
   private started = false;
   private stopped = false;
   private inspectorRequest = 0;
@@ -141,23 +255,33 @@ export class DashboardStore implements IDashboardStore {
       authError: null,
       connectionState: transport.getConnectionState(),
       daemonStopReason: null,
-      activeTab: 'monitor',
+      activeTab: 'overview',
       language: options.initialLanguage ?? 'zh-CN',
-      theme: options.initialTheme ?? 'system',
+      theme: options.initialTheme ?? DEFAULT_UI.theme,
+      beamEnabled: DEFAULT_UI.beam_enabled,
+      beamPalette: DEFAULT_UI.beam_palette,
+      beamSpeed: DEFAULT_UI.beam_speed,
+      timeWindow: '24h',
+      heatmapMetric: 'jobs',
       snapshot: null,
       lastError: null,
       searchQuery: '',
       statusFilter: 'all',
       engineFilter: 'all',
+      channelFilter: 'all',
+      batchFilter: 'all',
       actionInFlight: null,
       actionFeedback: null,
       inspector: emptyInspector(),
+      inspectorTab: 'output',
       configView: null,
       configDraft: null,
       configDirty: false,
       configSaving: false,
+      autoSaveStatus: 'idle',
       probingEngines: false,
       configConflict: null,
+      settingsTab: 'general',
       settingsSearch: '',
     };
   }
@@ -185,7 +309,10 @@ export class DashboardStore implements IDashboardStore {
         authState: this.transport.getAuthState(),
         connectionState: this.transport.getConnectionState(),
       });
-      if (this.state.authState === 'authenticated') await this.refreshSnapshotNow();
+      if (this.state.authState === 'authenticated') {
+        await this.refreshSnapshotNow();
+        void this.loadConfig();
+      }
       this.schedulePolling();
     } catch (error) {
       this.update({
@@ -202,8 +329,9 @@ export class DashboardStore implements IDashboardStore {
     this.stopped = true;
     this.started = false;
     this.pendingSnapshotRefresh = false;
-    if (this.timer !== undefined) this.timerClear(this.timer);
-    this.timer = undefined;
+    this.pendingAutoSaveAfterInFlight = false;
+    this.clearTimer();
+    this.clearAutoSaveTimer();
     this.unsubscribeTransport?.();
     this.unsubscribeTransport = undefined;
     this.transport.dispose();
@@ -215,9 +343,10 @@ export class DashboardStore implements IDashboardStore {
       this.update({ connectionState: event.state, authState: event.authState });
       this.schedulePolling();
     } else if (event.type === 'snapshot') {
-      this.acceptSnapshot(event.snapshot);
+      // Initial SSE snapshot carries all jobs (since_version: undefined on server).
+      this.acceptSnapshot(event.snapshot, false);
     } else if (event.type === 'state_change') {
-      this.requestSnapshotRefresh();
+      void this.requestSnapshotRefresh(false);
     } else {
       this.update({
         connectionState: 'daemon_stopped',
@@ -227,10 +356,41 @@ export class DashboardStore implements IDashboardStore {
     }
   }
 
-  private acceptSnapshot(snapshot: NonNullable<DashboardState['snapshot']>): void {
+  private acceptSnapshot(incoming: NonNullable<DashboardState['snapshot']>, isIncremental: boolean): void {
     const current = this.state.snapshot;
-    if (!current || snapshot.snapshot_version >= current.snapshot_version) {
-      this.update({ snapshot, lastError: null });
+    const prevSig = daemonSignature(current);
+    const nextSig = daemonSignature(incoming);
+
+    // If the daemon restarted (new PID or started_at), its snapshot_version reset; re-fetch full state.
+    if (current && isIncremental && prevSig && nextSig && prevSig !== nextSig) {
+      this.update({
+        snapshot: { ...incoming, jobs: sortJobs(incoming.jobs ?? []) },
+        lastError: null,
+      });
+      void this.requestSnapshotRefresh(true);
+      return;
+    }
+
+    if (!current || !isIncremental) {
+      if (!current || incoming.snapshot_version >= current.snapshot_version || (prevSig && nextSig && prevSig !== nextSig)) {
+        this.update({
+          snapshot: { ...incoming, jobs: sortJobs(incoming.jobs ?? []) },
+          lastError: null,
+        });
+      }
+      this.schedulePolling();
+      return;
+    }
+
+    if (incoming.snapshot_version >= current.snapshot_version) {
+      const mergedJobs = mergeJobs(current.jobs ?? [], incoming.jobs ?? []);
+      this.update({
+        snapshot: {
+          ...incoming,
+          jobs: mergedJobs,
+        },
+        lastError: null,
+      });
     }
     this.schedulePolling();
   }
@@ -238,6 +398,11 @@ export class DashboardStore implements IDashboardStore {
   private clearTimer(): void {
     if (this.timer !== undefined) this.timerClear(this.timer);
     this.timer = undefined;
+  }
+
+  private clearAutoSaveTimer(): void {
+    if (this.autoSaveTimer !== undefined) this.timerClear(this.autoSaveTimer);
+    this.autoSaveTimer = undefined;
   }
 
   private schedulePolling(): void {
@@ -249,11 +414,11 @@ export class DashboardStore implements IDashboardStore {
     const delay = active ? UI_POLL_ACTIVE_MS : UI_POLL_IDLE_MS;
     this.timer = this.timerSet(() => {
       this.timer = undefined;
-      this.requestSnapshotRefresh();
+      void this.requestSnapshotRefresh(false);
     }, delay);
   }
 
-  private requestSnapshotRefresh(): Promise<void> {
+  private requestSnapshotRefresh(forceFull = false): Promise<void> {
     if (
       this.state.authState !== 'authenticated' ||
       this.state.connectionState === 'daemon_stopped' ||
@@ -261,6 +426,7 @@ export class DashboardStore implements IDashboardStore {
     ) {
       return Promise.resolve();
     }
+    if (forceFull) this.forceFullNextSnapshot = true;
     if (this.inFlightSnapshotCount > 0) {
       this.pendingSnapshotRefresh = true;
       return Promise.resolve();
@@ -279,10 +445,17 @@ export class DashboardStore implements IDashboardStore {
     this.clearTimer();
     this.inFlightSnapshotCount = 1;
     this.pendingSnapshotRefresh = false;
+    const forceFull = this.forceFullNextSnapshot;
+    this.forceFullNextSnapshot = false;
+    const currentSnapshot = this.state.snapshot;
+    const since = !forceFull && currentSnapshot ? currentSnapshot.snapshot_version : undefined;
+    const isIncremental = since !== undefined;
     try {
-      const since = this.state.snapshot?.snapshot_version;
       const snapshot = await this.transport.fetchSnapshot(since);
-      this.acceptSnapshot(snapshot);
+      this.acceptSnapshot(snapshot, isIncremental);
+      if (this.state.inspector.jobId && !isJobInTerminalSnapshot(this.state.snapshot, this.state.inspector.jobId)) {
+        void this.loadInspectorLogs(false);
+      }
     } catch (error) {
       if (this.transport.getAuthState() === 'needs_code') {
         this.update({ authState: 'needs_code', connectionState: this.transport.getConnectionState(), authError: errorMessage(error) });
@@ -303,13 +476,48 @@ export class DashboardStore implements IDashboardStore {
     }
   }
 
-  setTab(tab: DashboardTab): void { this.update({ activeTab: tab }); }
-  setLanguage(lang: UiLanguage): void { this.update({ language: lang }); }
-  setTheme(theme: ThemePreference): void { this.update({ theme }); }
+  private syncAppearanceFromConfig(config: UiSafeConfig): Partial<DashboardState> {
+    const ui = normalizeUiPrefs(config.ui);
+    return {
+      ...(config.language === 'zh-CN' || config.language === 'en' ? { language: config.language } : {}),
+      ...(config.ui ? {
+        theme: ui.theme,
+        beamEnabled: ui.beam_enabled,
+        beamPalette: ui.beam_palette,
+        beamSpeed: ui.beam_speed,
+      } : {}),
+    };
+  }
+
+  setTab(tab: DashboardTab): void { this.update({ activeTab: normalizeTab(tab) }); }
+
+  setLanguage(lang: UiLanguage): void {
+    this.update({ language: lang });
+    if (this.state.configDraft) {
+      this.patchConfigImmediate((draft) => ({ ...draft, language: lang }));
+    }
+  }
+
+  setTheme(theme: ThemePreference): void {
+    this.update({ theme });
+    if (this.state.configDraft) {
+      this.patchConfigImmediate((draft) => ({
+        ...draft,
+        ui: { ...normalizeUiPrefs(draft.ui), theme },
+      }));
+    }
+  }
+
+  setTimeWindow(timeWindow: OverviewTimeWindow): void { this.update({ timeWindow }); }
+  setHeatmapMetric(heatmapMetric: OverviewHeatmapMetric): void { this.update({ heatmapMetric }); }
   setSearchQuery(query: string): void { this.update({ searchQuery: query }); }
   setStatusFilter(filter: JobFilterStatus): void { this.update({ statusFilter: filter }); }
   setEngineFilter(filter: 'all' | EngineKind): void { this.update({ engineFilter: filter }); }
+  setChannelFilter(channelFilter: string): void { this.update({ channelFilter }); }
+  setBatchFilter(batchFilter: string): void { this.update({ batchFilter }); }
+  setSettingsTab(settingsTab: SettingsSubTab): void { this.update({ settingsTab }); }
   setSettingsSearch(query: string): void { this.update({ settingsSearch: query }); }
+  setInspectorTab(inspectorTab: InspectorSubTab): void { this.update({ inspectorTab }); }
 
   async submitLaunchCode(code: string): Promise<boolean> {
     this.update({ authError: null, authState: 'exchanging' });
@@ -318,6 +526,7 @@ export class DashboardStore implements IDashboardStore {
       this.update({ authState: this.transport.getAuthState(), connectionState: this.transport.getConnectionState() });
       if (this.state.authState === 'authenticated') {
         await this.refreshSnapshotNow();
+        void this.loadConfig();
         this.schedulePolling();
         return true;
       }
@@ -335,7 +544,7 @@ export class DashboardStore implements IDashboardStore {
   }
 
   async refreshSnapshotNow(): Promise<void> {
-    await this.requestSnapshotRefresh();
+    await this.requestSnapshotRefresh(false);
   }
 
   async selectJob(jobId: string | null): Promise<void> {
@@ -350,7 +559,7 @@ export class DashboardStore implements IDashboardStore {
 
   private async loadInspectorLogs(replace: boolean): Promise<void> {
     const jobId = this.state.inspector.jobId;
-    if (!jobId || this.state.inspector.loading && !replace) return;
+    if (!jobId || (this.state.inspector.loading && !replace)) return;
     const requestId = ++this.inspectorRequest;
     const cursor = replace ? undefined : this.state.inspector.nextCursor;
     this.update({ inspector: { ...this.state.inspector, loading: true, error: null } });
@@ -392,7 +601,7 @@ export class DashboardStore implements IDashboardStore {
     try {
       await this.transport.performJobAction({ action, ...(targetId === undefined ? {} : { target_id: targetId }) });
       this.update({ actionFeedback: { ok: true, message: action }, actionInFlight: null });
-      void this.requestSnapshotRefresh();
+      void this.requestSnapshotRefresh(false);
       return true;
     } catch (error) {
       this.update({ actionFeedback: { ok: false, message: errorMessage(error) }, actionInFlight: null });
@@ -405,9 +614,17 @@ export class DashboardStore implements IDashboardStore {
   async loadConfig(): Promise<void> {
     try {
       const view = await this.transport.fetchConfig();
-      this.update({ configView: view, configDraft: view.config, configDirty: false, configConflict: null, lastError: null });
+      if (this.stopped) return;
+      this.update({
+        configView: view,
+        configDraft: view.config,
+        configDirty: false,
+        configConflict: null,
+        lastError: null,
+        ...this.syncAppearanceFromConfig(view.config),
+      });
     } catch (error) {
-      this.update({ lastError: errorMessage(error) });
+      if (!this.stopped) this.update({ lastError: errorMessage(error) });
     }
   }
 
@@ -415,26 +632,85 @@ export class DashboardStore implements IDashboardStore {
     const current = this.state.configDraft;
     if (!current) return;
     const next = mutator(current);
-    this.update({ configDraft: next, configDirty: true, configConflict: this.state.configConflict });
+    const dirty = Object.keys(safePatch(next, this.state.configView?.config)).length > 0;
+    this.update({
+      configDraft: next,
+      configDirty: dirty,
+      configConflict: this.state.configConflict,
+      ...this.syncAppearanceFromConfig(next),
+    });
+  }
+
+  patchConfigImmediate(
+    mutator: (draft: UiSafeConfig) => UiSafeConfig,
+    debounceMs = UI_AUTOSAVE_DEBOUNCE_MS,
+  ): void {
+    this.updateConfigDraft(mutator);
+    if (!this.state.configDirty) return;
+    this.clearAutoSaveTimer();
+    this.autoSaveTimer = this.timerSet(() => {
+      this.autoSaveTimer = undefined;
+      if (this.state.configSaving) {
+        this.pendingAutoSaveAfterInFlight = true;
+        return;
+      }
+      void this.saveConfigDraft();
+    }, Math.max(0, debounceMs));
   }
 
   resetConfigDraft(): void {
+    this.clearAutoSaveTimer();
+    this.pendingAutoSaveAfterInFlight = false;
     if (!this.state.configView) return;
-    this.update({ configDraft: this.state.configView.config, configDirty: false, configConflict: null });
+    this.update({
+      configDraft: this.state.configView.config,
+      configDirty: false,
+      configConflict: null,
+      autoSaveStatus: 'idle',
+      ...this.syncAppearanceFromConfig(this.state.configView.config),
+    });
   }
 
   async saveConfigDraft(): Promise<boolean> {
+    this.clearAutoSaveTimer();
     const view = this.state.configView;
     const draft = this.state.configDraft;
-    if (!view || !draft || this.state.configSaving) return false;
+    if (!view || !draft) return false;
+    if (this.state.configSaving) {
+      this.pendingAutoSaveAfterInFlight = true;
+      return false;
+    }
     const patch = safePatch(draft, view.config);
-    this.update({ configSaving: true, configConflict: null, lastError: null });
+    if (Object.keys(patch).length === 0) {
+      this.update({ configDirty: false, autoSaveStatus: 'saved' });
+      return true;
+    }
+    this.update({ configSaving: true, autoSaveStatus: 'saving', configConflict: null, lastError: null });
     try {
       const result = await this.transport.saveConfig({ config_version: view.config.config_version, patch });
+      const latestDraft = this.state.configDraft;
+      const hadMoreEditsWhileSaving = latestDraft !== draft && latestDraft !== null;
       const nextView: AppConfigView = { ...view, config: result.config };
-      this.update({ configView: nextView, configDraft: result.config, configDirty: false, configConflict: null, configSaving: false });
+      const mergedDraft: UiSafeConfig = hadMoreEditsWhileSaving
+        ? { ...latestDraft, config_version: result.config.config_version }
+        : result.config;
+      const stillDirty = hadMoreEditsWhileSaving && Object.keys(safePatch(mergedDraft, result.config)).length > 0;
+      this.update({
+        configView: nextView,
+        configDraft: mergedDraft,
+        configDirty: stillDirty,
+        configConflict: null,
+        configSaving: false,
+        autoSaveStatus: stillDirty ? 'saving' : 'saved',
+        ...this.syncAppearanceFromConfig(mergedDraft),
+      });
+      if ((this.pendingAutoSaveAfterInFlight || stillDirty) && !this.stopped) {
+        this.pendingAutoSaveAfterInFlight = false;
+        void this.saveConfigDraft();
+      }
       return true;
     } catch (error) {
+      this.pendingAutoSaveAfterInFlight = false;
       if (isConfigConflict(error)) {
         const supplied = serverConfig(errorDetails(error));
         let server = supplied;
@@ -445,15 +721,17 @@ export class DashboardStore implements IDashboardStore {
           serverConfig: server,
           message: errorMessage(error),
         } : null;
-        this.update({ configConflict: conflict, configSaving: false, lastError: errorMessage(error) });
+        this.update({ configConflict: conflict, configSaving: false, autoSaveStatus: 'error', lastError: errorMessage(error) });
       } else {
-        this.update({ configSaving: false, lastError: errorMessage(error) });
+        this.update({ configSaving: false, autoSaveStatus: 'error', lastError: errorMessage(error) });
       }
       return false;
     }
   }
 
   async resolveConfigConflictReload(): Promise<void> {
+    this.clearAutoSaveTimer();
+    this.pendingAutoSaveAfterInFlight = false;
     const server = this.state.configConflict?.serverConfig;
     if (server) {
       const view = this.state.configView;
@@ -462,6 +740,8 @@ export class DashboardStore implements IDashboardStore {
         configDraft: server,
         configDirty: false,
         configConflict: null,
+        autoSaveStatus: 'idle',
+        ...this.syncAppearanceFromConfig(server),
       });
       return;
     }
@@ -491,7 +771,22 @@ export class DashboardStore implements IDashboardStore {
     }
   }
 
+  async openModifiedFile(filePath: string): Promise<boolean> {
+    if (typeof this.transport.openWorkspaceFile !== 'function') return false;
+    try {
+      return await this.transport.openWorkspaceFile(filePath);
+    } catch {
+      return false;
+    }
+  }
+
   getInFlightSnapshotCount(): number { return this.inFlightSnapshotCount; }
+}
+
+function isJobInTerminalSnapshot(snapshot: AppSnapshot | null, jobId: string): boolean {
+  const job = snapshot?.jobs.find((item) => item.job_id === jobId);
+  if (!job) return false;
+  return job.status === 'succeeded' || job.status === 'failed' || job.status === 'cancelled';
 }
 
 function mergeLogEntries(current: readonly JobLogEntry[], incoming: readonly JobLogEntry[]): JobLogEntry[] {

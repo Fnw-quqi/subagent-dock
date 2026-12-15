@@ -29,9 +29,13 @@ import type {
   SideEffectEvidence,
   SlotSummary,
   TokenUsageSummary,
+  UiBeamPalette,
   UiLanguage,
+  UiPreferences,
+  UiPreferencesPatch,
   UiSafeConfig,
   UiSafeConfigPatch,
+  UiThemePreference,
 } from '../../shared/types.js';
 
 export type {
@@ -65,9 +69,13 @@ export type {
   SideEffectEvidence,
   SlotSummary,
   TokenUsageSummary,
+  UiBeamPalette,
   UiLanguage,
+  UiPreferences,
+  UiPreferencesPatch,
   UiSafeConfig,
   UiSafeConfigPatch,
+  UiThemePreference,
 };
 
 export const UI_POLL_ACTIVE_MS = 1_500;
@@ -75,6 +83,7 @@ export const UI_POLL_IDLE_MS = 5_000;
 export const UI_MAX_LOG_ENTRIES = 512;
 export const UI_DEFAULT_LOG_LIMIT_BYTES = 32_768;
 export const UI_DAEMON_TOKEN_HEADER = 'x-sadock-token';
+export const UI_AUTOSAVE_DEBOUNCE_MS = 350;
 
 export const ALL_JOB_STATUSES: readonly JobStatus[] = [
   'queued',
@@ -87,6 +96,15 @@ export const ALL_JOB_STATUSES: readonly JobStatus[] = [
   'succeeded',
   'failed',
   'cancelled',
+] as const;
+
+export const ALL_BEAM_PALETTES: readonly UiBeamPalette[] = [
+  'gemini',
+  'aurora',
+  'vivid',
+  'neon',
+  'theme',
+  'amber',
 ] as const;
 
 const TERMINAL_SET: ReadonlySet<JobStatus> = new Set<JobStatus>([
@@ -154,10 +172,18 @@ export interface IDashboardTransport {
   saveConfig(req: AppSaveConfigRequest): Promise<AppSaveConfigResponse>;
   probeEngines(): Promise<AppProbeEnginesResponse>;
   subscribeLiveEvents(listener: (event: LiveStreamEvent) => void): () => void;
+  openWorkspaceFile?(filePath: string): Promise<boolean>;
 }
 
-export type DashboardTab = 'monitor' | 'settings';
-export type ThemePreference = 'system' | 'light' | 'dark';
+export type ActiveDashboardTab = 'overview' | 'jobs' | 'channels' | 'settings';
+export type DashboardTab = ActiveDashboardTab | 'monitor';
+export type ThemePreference = UiThemePreference;
+export type OverviewTimeWindow = 'today' | '24h' | '7d' | 'all';
+export type OverviewHeatmapMetric = 'jobs' | 'tokens' | 'duration';
+export type SettingsSubTab = 'general' | 'allowlist' | 'channels' | 'resilience';
+export type InspectorSubTab = 'output' | 'logs' | 'attempts' | 'files';
+export type AutoSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
+
 export type JobFilterStatus =
   | 'all'
   | 'active'
@@ -193,23 +219,33 @@ export interface DashboardState {
   readonly authError: string | null;
   readonly connectionState: TransportConnectionState;
   readonly daemonStopReason: string | null;
-  readonly activeTab: DashboardTab;
+  readonly activeTab: ActiveDashboardTab;
   readonly language: UiLanguage;
   readonly theme: ThemePreference;
+  readonly beamEnabled: boolean;
+  readonly beamPalette: UiBeamPalette;
+  readonly beamSpeed: number;
+  readonly timeWindow: OverviewTimeWindow;
+  readonly heatmapMetric: OverviewHeatmapMetric;
   readonly snapshot: AppSnapshot | null;
   readonly lastError: string | null;
   readonly searchQuery: string;
   readonly statusFilter: JobFilterStatus;
   readonly engineFilter: 'all' | EngineKind;
+  readonly channelFilter: string;
+  readonly batchFilter: string;
   readonly actionInFlight: string | null;
   readonly actionFeedback: ActionFeedbackState | null;
   readonly inspector: InspectorState;
+  readonly inspectorTab: InspectorSubTab;
   readonly configView: AppConfigView | null;
   readonly configDraft: UiSafeConfig | null;
   readonly configDirty: boolean;
   readonly configSaving: boolean;
+  readonly autoSaveStatus: AutoSaveStatus;
   readonly probingEngines: boolean;
   readonly configConflict: SettingsConflictState | null;
+  readonly settingsTab: SettingsSubTab;
   readonly settingsSearch: string;
 }
 
@@ -221,10 +257,16 @@ export interface IDashboardStore {
   setTab(tab: DashboardTab): void;
   setLanguage(lang: UiLanguage): void;
   setTheme(theme: ThemePreference): void;
+  setTimeWindow(window: OverviewTimeWindow): void;
+  setHeatmapMetric(metric: OverviewHeatmapMetric): void;
   setSearchQuery(query: string): void;
   setStatusFilter(filter: JobFilterStatus): void;
   setEngineFilter(filter: 'all' | EngineKind): void;
+  setChannelFilter(channel: string): void;
+  setBatchFilter(batchId: string): void;
+  setSettingsTab(tab: SettingsSubTab): void;
   setSettingsSearch(query: string): void;
+  setInspectorTab(tab: InspectorSubTab): void;
   submitLaunchCode(code: string): Promise<boolean>;
   refreshSnapshotNow(): Promise<void>;
   selectJob(jobId: string | null): Promise<void>;
@@ -233,10 +275,12 @@ export interface IDashboardStore {
   runJobAction(action: AppJobActionType, targetId?: string): Promise<boolean>;
   loadConfig(): Promise<void>;
   updateConfigDraft(mutator: (draft: UiSafeConfig) => UiSafeConfig): void;
+  patchConfigImmediate(mutator: (draft: UiSafeConfig) => UiSafeConfig, debounceMs?: number): void;
   resetConfigDraft(): void;
   saveConfigDraft(): Promise<boolean>;
   resolveConfigConflictReload(): Promise<void>;
   probeEnginesNow(): Promise<void>;
+  openModifiedFile(filePath: string): Promise<boolean>;
   getInFlightSnapshotCount(): number;
 }
 

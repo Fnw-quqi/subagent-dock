@@ -1,7 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { createZstdDecompress } from 'node:zlib';
+import { isAbsolute } from 'node:path';
 import type { TokenUsageSummary } from '../shared/types.js';
 import type { IZstdArchiveVerifier, ZstdArchiveVerifyResult, ZstdVerifyOptions } from './contracts.js';
+import { extractApplyPatchPaths, isDshEditToolName, normalizeModifiedPath } from './dsh-protocol.js';
 import { Xxh64 } from './xxh64.js';
 
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
@@ -178,6 +180,7 @@ class DshJsonl {
   private readonly utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   private pending = '';
   readonly modifiedFiles = new Set<string>();
+  cwd: string | undefined;
   sessionId: string | undefined;
   finalAnswer: string | undefined;
   usage: TokenUsageSummary | undefined;
@@ -234,13 +237,17 @@ class DshJsonl {
 
     const session = entry.session_id ?? entry.sessionId ?? (entry.type === 'session' ? entry.id : undefined);
     if (typeof session === 'string' && session) this.sessionId = session;
+    const rawCwd = entry.cwd ?? data?.cwd;
+    if (typeof rawCwd === 'string' && isAbsolute(rawCwd.trim())) this.cwd ??= rawCwd.trim();
     const files = entry.modified_files ?? entry.modifiedFiles;
     if (Array.isArray(files)) {
       for (const file of files) {
         const path = isEntry(file) ? file.path : file;
-        if (typeof path === 'string' && path) this.modifiedFiles.add(path);
+        const normalized = typeof path === 'string' ? normalizeModifiedPath(path, this.cwd) : undefined;
+        if (normalized) this.modifiedFiles.add(normalized);
       }
     }
+    this.collectToolModifiedFiles(entry, message, data);
     this.usage = readUsage(entry.usage ?? data?.usage ?? message?.usage) ?? this.usage;
     const answer = entry.final_answer ?? entry.finalAnswer ??
       (terminal ? entry.result ?? entry.answer ?? entry.text : undefined);
@@ -255,6 +262,57 @@ class DshJsonl {
       const content = message?.content ?? entry.content ?? entry.text;
       const text = assistantText(content);
       if (text !== undefined) this.finalAnswer = text;
+    }
+  }
+
+  private collectToolModifiedFiles(entry: Entry, message: Entry | undefined, data: Entry | undefined): void {
+    const add = (raw: string | undefined): void => {
+      const normalized = normalizeModifiedPath(raw, this.cwd);
+      if (normalized) this.modifiedFiles.add(normalized);
+    };
+    const inspectCall = (call: Entry): void => {
+      const fn = isEntry(call.function) ? call.function : undefined;
+      const name = call.tool ?? call.tool_name ?? call.toolName ?? call.name ?? fn?.name;
+      if (isDshEditToolName(name)) {
+        const rawArgs = call.input ?? call.arguments ?? call.args ?? fn?.arguments;
+        const args: unknown = typeof rawArgs === 'string' && rawArgs.trim().startsWith('{')
+          ? (() => { try { return JSON.parse(rawArgs); } catch { return rawArgs; } })()
+          : rawArgs;
+        if (typeof args === 'string') {
+          for (const p of extractApplyPatchPaths(args, this.cwd)) add(p);
+        } else if (isEntry(args)) {
+          const direct = args.file_path ?? args.filePath ?? args.path ?? args.filename ?? args.target;
+          if (typeof direct === 'string') add(direct);
+          for (const patchKey of ['patchText', 'patch_text', 'patch', 'diff', 'input'] as const) {
+            for (const p of extractApplyPatchPaths(args[patchKey], this.cwd)) add(p);
+          }
+        }
+      }
+      for (const resKey of ['result', 'output', 'content', 'text'] as const) {
+        const val = call[resKey];
+        if (typeof val === 'string') {
+          for (const p of extractApplyPatchPaths(val, this.cwd)) add(p);
+        } else if (Array.isArray(val)) {
+          for (const part of val) {
+            if (isEntry(part) && typeof part.text === 'string') {
+              for (const p of extractApplyPatchPaths(part.text, this.cwd)) add(p);
+            }
+          }
+        }
+      }
+    };
+
+    inspectCall(entry);
+    if (data) inspectCall(data);
+    if (message) inspectCall(message);
+    for (const container of [entry, message, data]) {
+      if (!container) continue;
+      if (Array.isArray(container.tool_calls)) {
+        for (const item of container.tool_calls) if (isEntry(item)) inspectCall(item);
+      }
+      if (Array.isArray(container.content)) {
+        for (const part of container.content) if (isEntry(part)) inspectCall(part);
+      }
     }
   }
 }

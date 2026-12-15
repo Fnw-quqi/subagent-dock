@@ -1,12 +1,47 @@
-/** @jsxRuntime classic */
-/** @jsx h */
-import { h, type JSX } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import * as React from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  KeyRound,
+  Layers,
+  RefreshCw,
+  WifiOff,
+} from 'lucide-react';
+import {
+  Badge,
+  Button,
+  Card,
+  CopyCmdBox,
+  Input,
+  Tabs,
+  TabsList,
+  TabsTrigger,
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from './components/ui/index.js';
+import { useDashboardState, useDocumentAppearance } from './hooks.js';
 import { I18N_DICTIONARY, createTranslator, formatRuntimeMessage } from './i18n.js';
-import { CopyCmdBox, CapsuleTabs } from './primitives.js';
-import { MonitorView } from './monitor-view.js';
-import { SettingsView } from './settings-view.js';
-import type { DashboardState, IDashboardStore, TranslateFn, UiLanguage } from './types.js';
+import { cn } from './lib/utils.js';
+import type {
+  ActiveDashboardTab,
+  DashboardState,
+  IDashboardStore,
+  TranslateFn,
+  UiLanguage,
+} from './types.js';
+import { ChannelsView } from './views/channels-view.js';
+import { JobInspectorSheet } from './views/job-inspector-sheet.js';
+import { JobsView } from './views/jobs-view.js';
+import { OverviewView } from './views/overview-view.js';
+import { SettingsView } from './views/settings-view.js';
+
+export interface ViewProps {
+  readonly state: DashboardState;
+  readonly store: IDashboardStore;
+  readonly t: TranslateFn;
+}
 
 function formatStopReason(lang: UiLanguage, t: TranslateFn, reason: string): string {
   const key = `conn.reason.${reason}`;
@@ -25,140 +60,274 @@ function formatActionFeedback(
   return formatRuntimeMessage(lang, feedback.message);
 }
 
-export function DashboardApp(props: { store: IDashboardStore }): JSX.Element {
-  const { store } = props;
-  const [state, setState] = useState<DashboardState>(() => store.getState());
-  const t = createTranslator(state.language);
+export function DashboardApp({ store }: { store: IDashboardStore }): React.JSX.Element {
+  const state = useDashboardState(store);
+  const t = React.useMemo(() => createTranslator(state.language), [state.language]);
+  const [refreshing, setRefreshing] = React.useState(false);
 
-  useEffect(() => {
-    const unsubscribe = store.subscribe((nextState) => setState(nextState));
-    setState(store.getState());
-    return unsubscribe;
-  }, [store]);
-  useEffect(() => {
-    document.documentElement.lang = state.language;
-    document.documentElement.dataset.sdTheme = state.theme;
-  }, [state.language, state.theme]);
+  useDocumentAppearance(state.language, state.theme);
 
   const hostLabel = state.mode === 'agy-mcp' ? t('host.agy') : t('host.web');
-  const tabs = [
-    { id: 'monitor', label: t('tab.monitor') },
-    { id: 'settings', label: t('tab.settings'), ...(state.configDirty ? { badge: '•' } : {}) },
-  ];
   const needsCode = state.mode === 'web' && state.authState !== 'authenticated';
+  const activeCount = (state.snapshot?.slots.active ?? 0) + (state.snapshot?.slots.queued ?? 0);
+  const openBreakers = (state.snapshot?.channels ?? []).filter((ch) => ch.state !== 'closed').length;
+
+  const connDotClass =
+    state.connectionState === 'live_sse' || state.connectionState === 'polling'
+      ? 'bg-emerald-500'
+      : state.connectionState === 'connecting'
+        ? 'bg-amber-500 animate-pulse'
+        : 'bg-red-500';
+
+  const handleManualRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await store.refreshSnapshotNow();
+    } finally {
+      window.setTimeout(() => setRefreshing(false), 320);
+    }
+  };
 
   return (
-    <div class="sd-app-shell">
-      <header class="sd-topbar" style={{ position: 'sticky', top: 0, zIndex: 30 }}>
-        <a class="sd-brand" href="#monitor" onClick={(event) => {
-          event.preventDefault();
-          store.setTab('monitor');
-        }}>
-          <strong>{t('app.title')}</strong>
-          <span>{t('app.subtitle')}</span>
-        </a>
-        <div class="sd-topbar-status">
-          <span class="sd-connection-badge" data-state={state.connectionState}>
-            {t(`conn.${state.connectionState}`)}
-          </span>
-          <span class="sd-host-mode">{hostLabel}</span>
-        </div>
-        <CapsuleTabs items={tabs} activeId={state.activeTab}
-          ariaLabel={t('app.navigation')}
-          onSelect={(id) => {
-            if (id === 'monitor' || id === 'settings') store.setTab(id);
-          }} />
-        <div class="sd-topbar-controls">
-          <label class="sd-select-control">
-            <span>{t('app.language')}</span>
-            <select aria-label={t('app.language')} value={state.language}
-              onChange={(event) => store.setLanguage(event.currentTarget.value as UiLanguage)}>
-              <option value="zh-CN">{t('language.zhCN')}</option>
-              <option value="en">{t('language.en')}</option>
-            </select>
-          </label>
-          <label class="sd-select-control">
-            <span>{t('app.theme')}</span>
-            <select aria-label={t('app.theme')} value={state.theme}
-              onChange={(event) => store.setTheme(event.currentTarget.value as DashboardState['theme'])}>
-              <option value="system">{t('app.system')}</option>
-              <option value="light">{t('app.light')}</option>
-              <option value="dark">{t('app.dark')}</option>
-            </select>
-          </label>
-        </div>
-      </header>
+    <TooltipProvider delayDuration={180}>
+      <div className="sd-container-root min-h-screen bg-background text-foreground">
+        {/* Powertools-style centered minimalist header */}
+        <header className="sticky top-0 z-30 border-b border-border/70 bg-background/88 backdrop-blur-md">
+          <div className="mx-auto flex max-w-[1040px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => store.setTab('overview')}
+                className="group inline-flex items-center gap-2.5 text-left focus:outline-none cursor-pointer"
+              >
+                <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-primary/10 text-primary border border-primary/15 transition-transform group-hover:scale-105">
+                  <Layers className="h-4 w-4" />
+                </span>
+                <span className="text-[15px] font-semibold tracking-tight text-foreground">
+                  {t('app.title')}
+                </span>
+              </button>
 
-      {state.connectionState === 'daemon_stopped' && (
-        <div class="sd-offline-banner" role="status">
-          <div>
-            <strong>{t('offline.title')}</strong>
-            {state.daemonStopReason && (
-              <p>{t('conn.stopReason', { reason: formatStopReason(state.language, t, state.daemonStopReason) })}</p>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span
+                    className="inline-flex items-center gap-1.5 rounded-full bg-secondary/70 px-2 py-0.5 text-[11px] text-muted-foreground cursor-default"
+                    data-state={state.connectionState}
+                  >
+                    <span className={cn('h-1.5 w-1.5 rounded-full', connDotClass)} aria-hidden="true" />
+                    <span className="hidden sm:inline">{t(`conn.${state.connectionState}`)}</span>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>
+                  <div className="space-y-0.5">
+                    <div className="font-medium">{hostLabel}</div>
+                    <div className="text-muted-foreground">
+                      {t(`conn.${state.connectionState}`)}
+                      {state.snapshot ? ` · v${state.snapshot.snapshot_version}` : ''}
+                    </div>
+                  </div>
+                </TooltipContent>
+              </Tooltip>
+            </div>
+
+            {!needsCode && (
+              <div className="flex items-center gap-2 max-w-full overflow-x-auto">
+                <Tabs
+                  value={state.activeTab}
+                  onValueChange={(next) => store.setTab(next as ActiveDashboardTab)}
+                >
+                  <TabsList aria-label={t('app.navigation')}>
+                    <TabsTrigger value="overview">{t('tab.overview')}</TabsTrigger>
+                    <TabsTrigger value="jobs">
+                      <span>{t('tab.jobs')}</span>
+                      {activeCount > 0 && (
+                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary/15 px-1 text-[10px] font-semibold text-primary">
+                          {activeCount}
+                        </span>
+                      )}
+                    </TabsTrigger>
+                    <TabsTrigger value="channels">
+                      <span>{t('tab.channels')}</span>
+                      {openBreakers > 0 && (
+                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500/15 px-1 text-[10px] font-semibold text-red-600 dark:text-red-400">
+                          {openBreakers}
+                        </span>
+                      )}
+                    </TabsTrigger>
+                    <TabsTrigger value="settings">
+                      <span>{t('tab.settings')}</span>
+                      {state.autoSaveStatus === 'saving' && (
+                        <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
+                      )}
+                    </TabsTrigger>
+                  </TabsList>
+                </Tabs>
+
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      aria-label={t('app.refresh')}
+                      onClick={() => void handleManualRefresh()}
+                    >
+                      <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>{t('app.refresh')}</TooltipContent>
+                </Tooltip>
+              </div>
             )}
-            <p>{t('offline.hint')}</p>
           </div>
-          <CopyCmdBox command="sadock ui" copyLabel={t('common.copy')} copiedLabel={t('common.copied')} />
-        </div>
-      )}
+        </header>
 
-      {needsCode ? (
-        <LaunchCodeCard state={state} store={store} t={t} />
-      ) : (
-        <main class="sd-main-content">
-          {state.actionFeedback && (
-            <div class={`sd-feedback-banner ${state.actionFeedback.ok ? 'is-success' : 'is-error'}`} role="status">
-              <strong>{t('feedback.title')}</strong>
-              <span>{t('feedback.message', { message: formatActionFeedback(state.language, t, state.actionFeedback) })}</span>
-            </div>
+        {/* Main 1040px centered workspace */}
+        <main className="mx-auto max-w-[1040px] px-4 py-5 pb-12 sm:px-6 space-y-4">
+          {state.connectionState === 'daemon_stopped' && (
+            <Card className="border-amber-500/35 bg-amber-500/8 px-4 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <WifiOff className="h-4 w-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
+                  <div className="space-y-0.5 text-xs">
+                    <div className="font-semibold text-foreground">{t('offline.title')}</div>
+                    {state.daemonStopReason && (
+                      <p className="text-muted-foreground m-0">
+                        {t('conn.stopReason', {
+                          reason: formatStopReason(state.language, t, state.daemonStopReason),
+                        })}
+                      </p>
+                    )}
+                    <p className="text-muted-foreground m-0">{t('offline.hint')}</p>
+                  </div>
+                </div>
+                <CopyCmdBox
+                  command="sadock ui"
+                  copyLabel={t('common.copy')}
+                  copiedLabel={t('common.copied')}
+                />
+              </div>
+            </Card>
           )}
-          {state.lastError && (
-            <div class="sd-error-hint" role="alert">
-              <strong>{t('common.error')}</strong>
-              <span>{t('error.message', { message: formatRuntimeMessage(state.language, state.lastError) })}</span>
-            </div>
+
+          {needsCode ? (
+            <LaunchCodeCard state={state} store={store} t={t} />
+          ) : (
+            <>
+              {state.actionFeedback && (
+                <div
+                  role="status"
+                  className={cn(
+                    'flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs',
+                    state.actionFeedback.ok
+                      ? 'border-emerald-500/25 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300'
+                      : 'border-red-500/25 bg-red-500/8 text-red-700 dark:text-red-300',
+                  )}
+                >
+                  {state.actionFeedback.ok ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <AlertCircle className="h-4 w-4 shrink-0" />
+                  )}
+                  <span className="font-medium">{t('feedback.title')}：</span>
+                  <span>
+                    {t('feedback.message', {
+                      message: formatActionFeedback(state.language, t, state.actionFeedback),
+                    })}
+                  </span>
+                </div>
+              )}
+
+              {state.lastError && !state.configConflict && (
+                <div
+                  role="alert"
+                  className="flex items-center gap-2 rounded-xl border border-red-500/25 bg-red-500/8 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300"
+                >
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  <span className="font-medium">{t('common.error')}：</span>
+                  <span>
+                    {t('error.message', {
+                      message: formatRuntimeMessage(state.language, state.lastError),
+                    })}
+                  </span>
+                </div>
+              )}
+
+              {state.activeTab === 'overview' && <OverviewView state={state} store={store} t={t} />}
+              {state.activeTab === 'jobs' && <JobsView state={state} store={store} t={t} />}
+              {state.activeTab === 'channels' && <ChannelsView state={state} store={store} t={t} />}
+              {state.activeTab === 'settings' && <SettingsView state={state} store={store} t={t} />}
+
+              {/* Global slide-over Inspector Sheet works seamlessly from Overview or Jobs */}
+              <JobInspectorSheet state={state} store={store} t={t} />
+            </>
           )}
-          {state.activeTab === 'monitor'
-            ? <MonitorView state={state} store={store} t={t} />
-            : <SettingsView state={state} store={store} t={t} />}
         </main>
-      )}
-    </div>
+      </div>
+    </TooltipProvider>
   );
 }
 
-function LaunchCodeCard(props: {
-  state: DashboardState;
-  store: IDashboardStore;
-  t: TranslateFn;
-}): JSX.Element {
-  const { state, store, t } = props;
-  const [code, setCode] = useState('');
+function LaunchCodeCard({ state, store, t }: ViewProps): React.JSX.Element {
+  const [code, setCode] = React.useState('');
   return (
-    <main class="sd-auth-card">
-      <form onSubmit={(event) => {
-        event.preventDefault();
-        void store.submitLaunchCode(code);
-      }}>
-        <h1>{t('auth.title')}</h1>
-        <p>{t('auth.description')}</p>
-        <p>{t('auth.expiryHint')}</p>
-        <p>{t('auth.hint')}</p>
-        <label class="sd-setting-field">
-          <span>{t('auth.launchCode')}</span>
-          <input type="password" autoComplete="off" spellcheck={false} value={code}
-            placeholder={t('auth.placeholder')}
-            onInput={(event) => setCode(event.currentTarget.value)} />
-        </label>
-        {state.authError && (
-          <p class="sd-auth-error" role="alert">
-            {t('auth.errorMessage', { message: formatRuntimeMessage(state.language, state.authError) })}
-          </p>
-        )}
-        <button type="submit" class="sd-btn sd-btn-primary" disabled={state.authState === 'exchanging' || !code.trim()}>
-          {state.authState === 'exchanging' ? t('auth.exchanging') : t('auth.submit')}
-        </button>
-      </form>
-    </main>
+    <div className="mx-auto my-12 max-w-md">
+      <Card className="p-6 space-y-4">
+        <div className="flex items-center gap-3">
+          <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-primary/10 text-primary">
+            <KeyRound className="h-4.5 w-4.5" />
+          </span>
+          <div>
+            <h1 className="text-base font-semibold text-foreground m-0">{t('auth.title')}</h1>
+            <Badge tone="neutral" className="mt-1">
+              127.0.0.1
+            </Badge>
+          </div>
+        </div>
+        <p className="text-xs leading-relaxed text-muted-foreground m-0">{t('auth.description')}</p>
+        <p className="text-[11px] leading-relaxed text-muted-foreground m-0">{t('auth.expiryHint')}</p>
+
+        <form
+          className="space-y-3 pt-1"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void store.submitLaunchCode(code);
+          }}
+        >
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground" htmlFor="sd-launch-code">
+              {t('auth.launchCode')}
+            </label>
+            <Input
+              id="sd-launch-code"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              value={code}
+              placeholder={t('auth.placeholder')}
+              onChange={(event) => setCode(event.currentTarget.value)}
+              className="h-9 font-mono tracking-widest"
+            />
+          </div>
+
+          {state.authError && (
+            <p role="alert" className="text-xs text-destructive m-0">
+              {t('auth.errorMessage', {
+                message: formatRuntimeMessage(state.language, state.authError),
+              })}
+            </p>
+          )}
+
+          <Button
+            type="submit"
+            variant="default"
+            size="lg"
+            className="w-full"
+            disabled={state.authState === 'exchanging' || !code.trim()}
+          >
+            {state.authState === 'exchanging' ? t('auth.exchanging') : t('auth.submit')}
+          </Button>
+        </form>
+      </Card>
+    </div>
   );
 }

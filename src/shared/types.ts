@@ -54,9 +54,13 @@ import {
   SideEffectEvidenceSchema,
   SlotSummarySchema,
   TokenUsageSummarySchema,
+  UiBeamPaletteSchema,
   UiLanguageSchema,
+  UiPreferencesPatchSchema,
+  UiPreferencesSchema,
   UiSafeConfigPatchSchema,
   UiSafeConfigSchema,
+  UiThemePreferenceSchema,
   ValidateInputSchema,
   ValidateOutputSchema,
   ValidateTaskVerdictSchema,
@@ -78,6 +82,10 @@ export type PermissionMode = Infer<typeof PermissionModeSchema>;
 export type ReadonlyTier = Infer<typeof ReadonlyTierSchema>;
 export type BreakerState = Infer<typeof BreakerStateSchema>;
 export type UiLanguage = Infer<typeof UiLanguageSchema>;
+export type UiThemePreference = Infer<typeof UiThemePreferenceSchema>;
+export type UiBeamPalette = Infer<typeof UiBeamPaletteSchema>;
+export type UiPreferences = Infer<typeof UiPreferencesSchema>;
+export type UiPreferencesPatch = Infer<typeof UiPreferencesPatchSchema>;
 export type RetryClass = Infer<typeof RetryClassSchema>;
 export type ProcessFingerprint = Infer<typeof ProcessFingerprintSchema>;
 export type SideEffectEvidence = Infer<typeof SideEffectEvidenceSchema>;

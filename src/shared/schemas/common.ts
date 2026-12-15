@@ -174,6 +174,10 @@ export const JobSummaryViewSchema = z.object({
   engine: EngineKindSchema,
   attempts_count: NonNegativeIntSchema,
   duration_ms: NonNegativeIntSchema.optional(),
+  created_at: TimestampSchema.optional(),
+  started_at: TimestampSchema.optional(),
+  ended_at: TimestampSchema.optional(),
+  usage: TokenUsageSummarySchema.optional(),
   replayed_from_idempotency: z.boolean().optional(),
   preview_lines: z.array(z.string()).max(3).optional(),
 }).strict();

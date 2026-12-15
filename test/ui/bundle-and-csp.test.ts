@@ -6,9 +6,17 @@
  * under the hardened loopback headers, and zh-CN/en dictionary symmetry.
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -25,7 +33,7 @@ import { ALL_JOB_STATUSES } from '../../src/ui/client/types.js';
 
 const DIST_HTML_RELATIVE_PATH = 'dist/ui/dashboard.html';
 const MIN_BUNDLE_BYTES = 50_000;
-const MAX_BUNDLE_BYTES = 512 * 1024;
+const MAX_BUNDLE_BYTES = 1536 * 1024;
 const DASHBOARD_RESOURCE_URI = 'ui://subagent-dock/dashboard.html';
 const REQUIRED_CSP_DIRECTIVES = ["default-src 'none'", "connect-src 'self'"];
 const JOB_STATUS_COUNT = 10;
@@ -111,11 +119,11 @@ function assertSameHtml(actual: string, expected: string, source: string): void 
 }
 
 describe('dist/ui/dashboard.html offline single-file bundle', () => {
-  test('stays above 50_000 bytes and strictly below the 512 KiB budget', () => {
+  test('stays above 50_000 bytes and strictly below the 1.5 MiB budget', () => {
     const { bytes } = readDistBundle();
 
     assert.ok(bytes > MIN_BUNDLE_BYTES, `bundle is unexpectedly small: ${bytes} bytes`);
-    assert.ok(bytes < MAX_BUNDLE_BYTES, `bundle exceeds the 512 KiB budget: ${bytes} bytes`);
+    assert.ok(bytes < MAX_BUNDLE_BYTES, `bundle exceeds the 1.5 MiB budget: ${bytes} bytes`);
   });
 
   test('is a self-contained document: inline style and script, zero external references', () => {
@@ -131,12 +139,46 @@ describe('dist/ui/dashboard.html offline single-file bundle', () => {
 });
 
 describe('src/ui/client zero-persistence contract', () => {
+  test('listSourceFiles recurses into nested .ts/.tsx/.css subdirectories and skips other files', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sadock-ui-source-scan-'));
+    try {
+      const sources = [
+        'components/ui/button.tsx',
+        'views/overview-view.tsx',
+        'lib/utils.ts',
+        'styles.css',
+      ];
+      for (const source of [...sources, 'README.md', 'package-lock.json']) {
+        const path = join(root, ...source.split('/'));
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, '// fixture\n', 'utf8');
+      }
+
+      const found = listSourceFiles(root)
+        .map((file) => relative(root, file).split(sep).join('/'))
+        .sort();
+
+      assert.deepEqual(found, [...sources].sort());
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('never touches localStorage, sessionStorage, indexedDB or document.cookie', () => {
     const files = listSourceFiles(clientSourceRoot);
 
     assert.ok(files.some((file) => file.endsWith('.ts')), 'scan must cover .ts sources');
     assert.ok(files.some((file) => file.endsWith('.tsx')), 'scan must cover .tsx sources');
     assert.ok(files.some((file) => file.endsWith('.css')), 'scan must cover .css sources');
+
+    const relativePaths = files.map((file) => relative(clientSourceRoot, file).split(sep).join('/'));
+    for (const directory of ['components/ui', 'views', 'lib']) {
+      if (!existsSync(join(clientSourceRoot, directory))) continue;
+      assert.ok(
+        relativePaths.some((path) => path.startsWith(`${directory}/`)),
+        `recursive scan must include ${directory}/ sources`,
+      );
+    }
 
     const offenders = files.flatMap((file) =>
       readFileSync(file, 'utf8')

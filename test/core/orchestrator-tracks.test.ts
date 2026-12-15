@@ -356,3 +356,131 @@ test('allow_non_whitelisted only admits discovered non-allowlisted models with s
   await rejects(send(orch, [base]), 'IDEMPOTENCY_CONFLICT', 409);
   await rejects(send(orch, [{ ...base, idempotency_key: 'not-discovered', model: 'not-discovered', allow_non_whitelisted: true }]), 'INVALID_REQUEST', 400);
 });
+
+test('global default_timeout_sec (1200s) and default_stream_idle_timeout_sec (300s) apply when omitted and respect config overrides', async (t) => {
+  const { orch, seen, dir } = await arm(t, 1, 4, () => DONE);
+  const resDefault = await send(orch, [task(sub(dir, 'def-to'), 'read-only', { model: 'default-timeouts' })]);
+  await settle(orch);
+  const defaultCtx = seen.find(c => c.jobId === resDefault.jobs[0]!.job_id);
+  assert.equal(defaultCtx?.timeoutMs, 1_200_000);
+  assert.equal(defaultCtx?.streamIdleTimeoutMs, 300_000);
+
+  const custom = await arm(t, 1, 4, () => DONE, d => d, () => undefined, {
+    config: { default_timeout_sec: 480, default_stream_idle_timeout_sec: 180 },
+  });
+  const resCustom = await send(custom.orch, [
+    task(sub(custom.dir, 'cfg-to'), 'read-only', { model: 'cfg-timeouts' }),
+    task(sub(custom.dir, 'task-to'), 'read-only', { model: 'task-timeouts', timeout_sec: 90, stream_idle_timeout_sec: 45 }),
+  ]);
+  await settle(custom.orch);
+  const cfgCtx = custom.seen.find(c => c.jobId === resCustom.jobs[0]!.job_id);
+  const taskCtx = custom.seen.find(c => c.jobId === resCustom.jobs[1]!.job_id);
+  assert.equal(cfgCtx?.timeoutMs, 480_000);
+  assert.equal(cfgCtx?.streamIdleTimeoutMs, 180_000);
+  assert.equal(taskCtx?.timeoutMs, 90_000);
+  assert.equal(taskCtx?.streamIdleTimeoutMs, 45_000);
+});
+
+test('FIFO launch stagger paces multi-task batch launches by 150-250ms without holding mailbox against queued cancellation', async (t) => {
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'sadock-stagger-'));
+  const homePaths = resolveHomePaths(dir);
+  const store = new YamlConfigStore(homePaths);
+  const clock = new FakeClock();
+  const launchTimes: Array<{ jobId: string; atMs: number }> = [];
+  const parked = [deferred<EngineAttemptOutcome>(), deferred<EngineAttemptOutcome>(), deferred<EngineAttemptOutcome>()];
+  let idx = 0;
+  const engine = new MockEngineDriver({
+    defaultScript: {
+      result: (ctx) => {
+        launchTimes.push({ jobId: ctx.jobId, atMs: clock.nowMs() });
+        return parked[idx++]?.promise ?? DONE;
+      },
+    },
+  });
+  const { orchestrator: orch } = createSadockOrchestrator({
+    homePaths,
+    clock,
+    configStore: store,
+    allowMockEngine: true,
+    drivers: [engine],
+    launchStaggerMs: { min: 150, max: 250 },
+    random: () => 0.5, // deterministic 200ms stagger
+  });
+  t.after(async () => {
+    for (const p of parked) p.resolve(DONE);
+    await orch.shutdown();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const t0 = clock.nowMs();
+  const batch = await send(orch, [
+    task(sub(dir, 's1'), 'read-only', { model: 'stagger-1' }),
+    task(sub(dir, 's2'), 'read-only', { model: 'stagger-2' }),
+    task(sub(dir, 's3'), 'read-only', { model: 'stagger-3' }),
+  ]);
+  await settle(orch);
+  const [id1, id2, id3] = batch.jobs.map(j => j.job_id) as [string, string, string];
+
+  // Task 1 launches immediately at t0; tasks 2 & 3 remain queued during the 200ms stagger window.
+  assert.equal(launchTimes.length, 1);
+  assert.deepEqual(launchTimes[0], { jobId: id1, atMs: t0 });
+  assert.deepEqual(await states(orch, id1, id2, id3), ['running', 'queued', 'queued']);
+
+  // Cancelling task 3 while still queued during stagger immediately tombstones it without spawning.
+  await clock.advance(50, () => settle(orch));
+  await cancel(orch, id3);
+  await settle(orch);
+  assert.deepEqual(await states(orch, id1, id2, id3), ['running', 'queued', 'cancelled']);
+
+  // Advancing to t0 + 200ms launches task 2; task 3 never spawns.
+  await clock.advance(150, () => settle(orch));
+  assert.equal(launchTimes.length, 2);
+  assert.deepEqual(launchTimes[1], { jobId: id2, atMs: t0 + 200 });
+  await clock.advance(500, () => settle(orch));
+  assert.equal(launchTimes.length, 2);
+});
+
+test('explicit wildcard channel fallback_models rescues zero-side-effect OVERLOAD jobs without silent switching when unconfigured', async (t) => {
+  const { orch, clock, seen, dir } = await arm(
+    t,
+    1,
+    4,
+    (ctx) =>
+      ctx.model === 'codex-primary'
+        ? failed('OVERLOAD', { side_effect_evidence: evidence('rejected_before_turn') })
+        : { ...DONE, final_answer: `rescued-by-${ctx.model}` },
+    d => d,
+    () => undefined,
+    {
+      engine: 'codex',
+      modelDirectory: [
+        { engine: 'codex', model: 'codex-primary', channel: 'codex/codex-primary', max_effort: 'high', readonly_tier: 1 },
+        { engine: 'codex', model: 'codex-backup', channel: 'codex/codex-backup', max_effort: 'high', readonly_tier: 1 },
+      ],
+      config: {
+        channels: {
+          'codex/*': { fallback_models: ['codex-backup'] },
+        },
+      },
+    },
+  );
+
+  const res = await send(orch, [
+    task(sub(dir, 'fb-1'), 'workspace-write', {
+      engine: 'codex',
+      model: 'codex-primary',
+      idempotency_key: 'fb-overload-1',
+    }),
+  ]);
+  const jobId = first(res.jobs);
+  await settle(orch);
+  assert.deepEqual(await states(orch, jobId), ['backoff_r']);
+
+  await clock.advance(5_000, () => settle(orch));
+  const [finalView] = await views(orch, jobId);
+  assert.equal(finalView?.status, 'succeeded');
+  assert.equal(finalView?.model, 'codex-backup');
+  assert.equal(finalView?.final_answer, 'rescued-by-codex-backup');
+  const jobAttemptModels = seen.filter(c => c.jobId === jobId).map(c => c.model);
+  assert.deepEqual(jobAttemptModels, ['codex-primary', 'codex-backup']);
+});

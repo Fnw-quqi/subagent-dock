@@ -623,6 +623,19 @@ test('classifyDshError separates 429 quota from rate limit, and thinking exhaust
   }
   for (const message of ['balance exhausted', '账户余额不足', '超出额度']) assert.equal(classifyDshError(message, 1, false).code, 'QUOTA');
   assert.equal(classifyDshError('stream idle timeout', 1, false).code, 'JOB_TIMEOUT');
+  assert.equal(classifyDshError('PI_AI_ERROR: Upstream response stream was interrupted', 1, false).code, 'TRANSPORT');
+  assert.equal(classifyDshError('PI_AI_ERROR: connection lost', 1, false).code, 'TRANSPORT');
+  assert.equal(classifyDshError('PI_AI_ERROR: malformed server-sent event', 1, false).code, 'TRANSPORT');
+  assert.equal(
+    classifyDshError(
+      'PI_AI_ERROR: upstream_error: Upstream service temporarily unavailable, please retry. Other lines were tried automatically and also failed; not related to your account.',
+      1,
+      false,
+    ).code,
+    'OVERLOAD',
+  );
+  assert.equal(classifyDshError('PI_AI_ERROR: upstream_error: bad gateway from upstream', 1, false).code, 'SERVER');
+  assert.equal(classifyDshError('PI_AI_ERROR: fatal adapter invariant violation', 1, false).code, 'PI_AI_ERROR');
 });
 
 const FIXTURE_DSH_CONFIG = `- id: llm-pi-ai
@@ -950,16 +963,16 @@ test('verified multi-frame archive admits a writable 429 into BackoffR; a trunca
   assert.equal(goodAttempt?.side_effect_evidence.archive_check?.terminator_found, true);
   assert.ok((goodAttempt?.side_effect_evidence.archive_check?.frames ?? 0) >= 2);
 
-  const patches = recorder.launched.map((spec) => argValue(spec.args, '--patch')).filter((path): path is string => path !== undefined);
-  assert.ok(patches.length >= 2);
-  for (const patch of patches) assert.equal(await exists(patch), false, `patch left behind: ${patch}`);
-
   const badStatus = await waitStatus(badId, (status) => status === 'failed' || status === 'retry_b');
   assert.notEqual(badStatus, 'backoff_r');
   assert.ok(badStatus === 'failed' || badStatus === 'retry_b', `truncated archive must not enter BackoffR, got ${badStatus}`);
   const badDetail = await orchestrator.detail({ job_id: badId, sections: ['attempts'] });
   assert.notEqual(badDetail.attempts?.at(-1)?.side_effect_evidence.kind, 'archive_verified');
   assert.notEqual(badDetail.attempts?.at(-1)?.retry_class, 'backoff_r');
+
+  const patches = recorder.launched.map((spec) => argValue(spec.args, '--patch')).filter((path): path is string => path !== undefined);
+  assert.ok(patches.length >= 2);
+  for (const patch of patches) assert.equal(await exists(patch), false, `patch left behind: ${patch}`);
 });
 
 test('DshHeadlessDriver fail-closes zero-side-effect evidence after turn_start or mismatched archive session_id', async (t) => {
@@ -1005,4 +1018,71 @@ process.exit(0);
   assert.equal(mismatchOutcome.ok, false);
   assert.match(mismatchOutcome.error_message ?? '', /session_id_mismatch/);
   assert.equal(mismatchOutcome.side_effect_evidence.kind, 'none');
+});
+
+test('DSH apply_patch modified_files extraction works in both live JSONL stream and .zstd session archives without git-status false positives', async () => {
+  const cwd = '/Users/example/project';
+  const streamState = createDshStreamState();
+  for (const event of [
+    { type: 'session', sessionId: 'session-patch-1', cwd },
+    {
+      type: 'tool_call',
+      callId: 'c-git',
+      tool: 'bash',
+      input: { command: 'git status --short' },
+    },
+    {
+      type: 'tool_result',
+      callId: 'c-git',
+      status: 'completed',
+      result: ' M unrelated/dirty-file.ts\n M package.json',
+    },
+    {
+      type: 'tool_call',
+      callId: 'c-patch',
+      tool: 'apply_patch',
+      input: {
+        patchText: [
+          '*** Begin Patch',
+          '*** Update File: src/ui/views/channels-view.tsx',
+          '@@',
+          '*** Add File: src/ui/views/new-helper.ts',
+          '*** End Patch',
+        ].join('\n'),
+      },
+    },
+    {
+      type: 'tool_result',
+      callId: 'c-patch',
+      status: 'completed',
+      result: [
+        'Success. Updated the following files:',
+        `M ${cwd}/src/ui/views/channels-view.tsx`,
+        `A ${cwd}/src/ui/views/new-helper.ts`,
+      ].join('\n'),
+    },
+    { type: 'final', sessionId: 'session-patch-1', reason: { kind: 'completed' }, text: 'done' },
+  ]) {
+    parseDshJsonLine(streamState, JSON.stringify(event));
+  }
+
+  assert.deepEqual(streamState.modified_files, [
+    `${cwd}/src/ui/views/channels-view.tsx`,
+    `${cwd}/src/ui/views/new-helper.ts`,
+  ]);
+
+  const archivePayload = [
+    JSON.stringify({ type: 'session', sessionId: 'session-patch-1', cwd }),
+    JSON.stringify({
+      type: 'tool_call',
+      tool: 'apply_patch',
+      input: { patchText: '*** Begin Patch\n*** Update File: src/engines/dsh-protocol.ts\n*** End Patch' },
+    }),
+    JSON.stringify({ type: 'turn_end', status: 'completed', result: 'ok' }),
+  ].join('\n') + '\n';
+  const zstdBuffer = zstdCompressSync(Buffer.from(archivePayload, 'utf8'), { params: ZSTD_PARAMS });
+  const verifier = new DshZstdArchiveVerifier();
+  const verified = await verifier.verifyBuffer(zstdBuffer);
+  assert.equal(verified.verified, true);
+  assert.deepEqual(verified.modified_files, [`${cwd}/src/engines/dsh-protocol.ts`]);
 });

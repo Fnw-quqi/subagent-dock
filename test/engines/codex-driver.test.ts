@@ -413,3 +413,156 @@ test('Codex lightweight isolation disables every configured MCP server before re
   assert.ok(prefix.includes('mcp_servers."dotted.srv".enabled=false'));
   assert.equal(prefix.includes('mcp_servers={}'), false);
 });
+
+test('Codex capacity-reconnect dual gate: aborts immediately on 2nd strike (Reconnecting 2/5) and classifies as OVERLOAD', async () => {
+  for (const priorTool of [false, true]) {
+    let stopReasons: Array<string | undefined> = [];
+    let resolveExit!: (val: ManagedProcessExit) => void;
+    const exitPromise = new Promise<ManagedProcessExit>((res) => { resolveExit = res; });
+    let emitStdout!: (line: string) => void;
+
+    const driver = new CodexExecDriver({
+      binaryDiscovery: {
+        async discover() {
+          return { engine: 'codex', available: true, source: 'path', resolved_bin: '/bin/codex', readonly_tier: 1 };
+        },
+      },
+      capacityReconnectLimit: 2,
+      capacityReconnectGraceMs: 60_000,
+      processRunner: {
+        async runBuffered() { throw new Error('unexpected buffered'); },
+        async spawn(spec) {
+          emitStdout = (line) => spec.onStdoutLine?.(line);
+          return {
+            pid: 999,
+            fingerprint: { pid: 999, process_start_time: 'cap-2nd' },
+            cleanupStrategy: 'posix-pgid',
+            exit: exitPromise,
+            async stop(reason) {
+              stopReasons.push(reason);
+              resolveExit({ ...exit, exitCode: 143, signal: 'SIGTERM', stoppedByCaller: true });
+            },
+          };
+        },
+      },
+    });
+
+    const handle = await driver.spawnAttempt({ ...ctx, permissionMode: 'workspace-write' });
+    emitStdout(JSON.stringify({ type: 'thread.started', thread_id: session }));
+    emitStdout(JSON.stringify({ type: 'turn.started' }));
+    if (priorTool) {
+      emitStdout(JSON.stringify({ type: 'item.completed', item: { id: 'cmd-1', type: 'command_execution' } }));
+    }
+    emitStdout(JSON.stringify({
+      type: 'error',
+      message: 'Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)',
+    }));
+    assert.equal(stopReasons.length, 0, '1st capacity reconnect must allow one brief recovery chance');
+
+    emitStdout(JSON.stringify({
+      type: 'error',
+      message: 'Reconnecting... 2/5 (Selected model is at capacity. Please try a different model.)',
+    }));
+    const outcome = await handle.result;
+    assert.deepEqual(stopReasons, ['codex capacity reconnect limit']);
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.error_code, 'OVERLOAD');
+    assert.equal(outcome.session_id, session);
+    if (!priorTool) {
+      assert.equal(outcome.progress_made, false);
+      assert.equal(outcome.side_effect_evidence.kind, 'rejected_before_turn');
+      assert.equal(outcome.side_effect_evidence.tool_call_count, 0);
+    } else {
+      assert.equal(outcome.progress_made, true);
+      assert.equal(outcome.side_effect_evidence.tool_call_count, 1);
+    }
+  }
+});
+
+test('Codex capacity-reconnect dual gate: 1st strike aborts after grace window if stalled, but succeeds cleanly if turn recovers', async () => {
+  // Part A: 1st strike stalls past grace window -> OVERLOAD
+  {
+    let resolveExit!: (val: ManagedProcessExit) => void;
+    const exitPromise = new Promise<ManagedProcessExit>((res) => { resolveExit = res; });
+    let emitStdout!: (line: string) => void;
+    const driver = new CodexExecDriver({
+      binaryDiscovery: {
+        async discover() {
+          return { engine: 'codex', available: true, source: 'path', resolved_bin: '/bin/codex', readonly_tier: 1 };
+        },
+      },
+      capacityReconnectLimit: 2,
+      capacityReconnectGraceMs: 35,
+      processRunner: {
+        async runBuffered() { throw new Error('unexpected buffered'); },
+        async spawn(spec) {
+          emitStdout = (line) => spec.onStdoutLine?.(line);
+          return {
+            pid: 1001,
+            fingerprint: { pid: 1001, process_start_time: 'cap-grace' },
+            cleanupStrategy: 'posix-pgid',
+            exit: exitPromise,
+            async stop() {
+              resolveExit({ ...exit, exitCode: 143, signal: 'SIGTERM', stoppedByCaller: true });
+            },
+          };
+        },
+      },
+    });
+    const handle = await driver.spawnAttempt(ctx);
+    emitStdout(JSON.stringify({ type: 'thread.started', thread_id: session }));
+    emitStdout(JSON.stringify({
+      type: 'error',
+      message: 'Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)',
+    }));
+    const outcome = await handle.result;
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.error_code, 'OVERLOAD');
+  }
+
+  // Part B: 1st strike recovers within grace window -> ok: true
+  {
+    let resolveExit!: (val: ManagedProcessExit) => void;
+    const exitPromise = new Promise<ManagedProcessExit>((res) => { resolveExit = res; });
+    let emitStdout!: (line: string) => void;
+    const driver = new CodexExecDriver({
+      binaryDiscovery: {
+        async discover() {
+          return { engine: 'codex', available: true, source: 'path', resolved_bin: '/bin/codex', readonly_tier: 1 };
+        },
+      },
+      capacityReconnectLimit: 2,
+      capacityReconnectGraceMs: 250,
+      processRunner: {
+        async runBuffered() { throw new Error('unexpected buffered'); },
+        async spawn(spec) {
+          emitStdout = (line) => spec.onStdoutLine?.(line);
+          return {
+            pid: 1002,
+            fingerprint: { pid: 1002, process_start_time: 'cap-recover' },
+            cleanupStrategy: 'posix-pgid',
+            exit: exitPromise,
+            async stop() {
+              resolveExit({ ...exit, exitCode: 143, signal: 'SIGTERM', stoppedByCaller: true });
+            },
+          };
+        },
+      },
+    });
+    const handle = await driver.spawnAttempt(ctx);
+    emitStdout(JSON.stringify({ type: 'thread.started', thread_id: session }));
+    emitStdout(JSON.stringify({
+      type: 'error',
+      message: 'Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)',
+    }));
+    emitStdout(JSON.stringify({
+      type: 'item.completed',
+      item: { id: 'msg-1', type: 'agent_message', text: 'Recovered after 1st reconnect.' },
+    }));
+    emitStdout(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } }));
+    resolveExit({ ...exit, exitCode: 0 });
+    const outcome = await handle.result;
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.final_answer, 'Recovered after 1st reconnect.');
+  }
+});

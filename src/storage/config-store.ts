@@ -4,13 +4,16 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import {
   DEFAULT_DAEMON_PORT,
   DEFAULT_IDLE_SHUTDOWN_MS,
+  DEFAULT_JOB_TIMEOUT_SEC,
   DEFAULT_LEDGER_RETENTION_DAYS,
   DEFAULT_MAX_NESTING_DEPTH,
   DEFAULT_GLOBAL_MAX_CONCURRENT,
+  DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
 } from '../shared/constants.js';
 import type { IConfigStore } from '../shared/contracts.js';
 import { SadockError } from '../shared/errors.js';
 import {
+  DEFAULT_UI_PREFERENCES,
   parseUiSafeConfigPatch,
   SadockConfigSchema,
   UiSafeConfigSchema,
@@ -27,6 +30,8 @@ export function createDefaultConfig(): SadockConfig {
     max_nesting_depth: DEFAULT_MAX_NESTING_DEPTH,
     strict_hard_sandbox: false,
     ledger_retention_days: DEFAULT_LEDGER_RETENTION_DAYS,
+    default_timeout_sec: DEFAULT_JOB_TIMEOUT_SEC,
+    default_stream_idle_timeout_sec: DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
     daemon: {
       preferred_port: DEFAULT_DAEMON_PORT,
       idle_shutdown_ms: DEFAULT_IDLE_SHUTDOWN_MS,
@@ -39,6 +44,7 @@ export function createDefaultConfig(): SadockConfig {
     },
     channels: {},
     allowlist: [],
+    ui: { ...DEFAULT_UI_PREFERENCES },
     engines_bin: {},
   });
 }
@@ -77,7 +83,23 @@ export class YamlConfigStore implements IConfigStore {
     await ensureHomeDirs(this.homePaths);
     try {
       const raw = await readFile(this.configPath, 'utf8');
-      const config = SadockConfigSchema.parse(parseYaml(raw));
+      const parsedRaw = parseYaml(raw);
+      const withUiDefaults =
+        typeof parsedRaw === 'object' && parsedRaw !== null && !Array.isArray(parsedRaw)
+          ? {
+              default_timeout_sec: DEFAULT_JOB_TIMEOUT_SEC,
+              default_stream_idle_timeout_sec: DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
+              ...parsedRaw,
+              ui: {
+                ...DEFAULT_UI_PREFERENCES,
+                ...(typeof (parsedRaw as Record<string, unknown>).ui === 'object' &&
+                (parsedRaw as Record<string, unknown>).ui !== null
+                  ? ((parsedRaw as Record<string, unknown>).ui as Record<string, unknown>)
+                  : {}),
+              },
+            }
+          : parsedRaw;
+      const config = SadockConfigSchema.parse(withUiDefaults);
       return { config, raw };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -122,9 +144,15 @@ export class YamlConfigStore implements IConfigStore {
         ...current,
         ...patch,
         config_version: current.config_version + 1,
+        default_timeout_sec: patch.default_timeout_sec ?? current.default_timeout_sec ?? DEFAULT_JOB_TIMEOUT_SEC,
+        default_stream_idle_timeout_sec:
+          patch.default_stream_idle_timeout_sec ??
+          current.default_stream_idle_timeout_sec ??
+          DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
         daemon: { ...current.daemon, ...(patch.daemon ?? {}) },
         codex: { ...current.codex, ...(patch.codex ?? {}) },
         auto_resume: { ...current.auto_resume, ...(patch.auto_resume ?? {}) },
+        ui: { ...DEFAULT_UI_PREFERENCES, ...(current.ui ?? {}), ...(patch.ui ?? {}) },
         engines_bin: current.engines_bin,
       });
       await atomicWriteFile(this.configPath, serializeConfig(next));

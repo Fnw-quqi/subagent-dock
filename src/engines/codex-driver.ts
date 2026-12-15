@@ -29,6 +29,9 @@ import {
   readCodexMcpServerNames,
 } from './codex-conformance.js';
 
+export const DEFAULT_CODEX_CAPACITY_RECONNECT_LIMIT = 2;
+export const DEFAULT_CODEX_CAPACITY_STALL_MS = 60_000;
+
 export interface CodexExecDriverDeps {
   readonly binaryDiscovery: IBinaryDiscovery;
   readonly processRunner: IProcessRunner;
@@ -37,6 +40,10 @@ export interface CodexExecDriverDeps {
   readonly codexHomeDir?: string | undefined;
   /** Default false so a normal probe does not spend a Codex turn. */
   readonly runConformanceOnProbe?: boolean | undefined;
+  /** Max capacity/overload reconnect attempts observed in-stream before aborting (default 2). */
+  readonly capacityReconnectLimit?: number | undefined;
+  /** Max no-progress grace window in ms after the first capacity/overload reconnect event (default 60_000). */
+  readonly capacityReconnectGraceMs?: number | undefined;
 }
 
 export interface BuildCodexExecArgsOptions {
@@ -136,7 +143,21 @@ const TOOL_TYPES = new Set([
   'mcp_tool_call_end',
 ]);
 
-type Phase = 'running' | 'mismatch' | 'idle' | 'caller-stop';
+type Phase = 'running' | 'mismatch' | 'idle' | 'capacity-overload' | 'caller-stop';
+
+const CAPACITY_RECONNECT_RE = /\breconnecting\b/i;
+const CAPACITY_RECONNECT_INDEX_RE = /\breconnecting[^\d\n]{0,24}(\d+)\s*\/\s*(\d+)/i;
+const CAPACITY_OVERLOAD_RE =
+  /\b503\b|overloaded|service (?:temporarily )?unavailable|temporarily unavailable|at capacity|server (?:is )?busy/i;
+
+function parseCapacityReconnect(message: string | undefined): { attemptNumber?: number | undefined } | undefined {
+  if (!message || !CAPACITY_RECONNECT_RE.test(message) || !CAPACITY_OVERLOAD_RE.test(message)) {
+    return undefined;
+  }
+  const idxMatch = CAPACITY_RECONNECT_INDEX_RE.exec(message);
+  const parsed = idxMatch?.[1] ? Number(idxMatch[1]) : Number.NaN;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? { attemptNumber: parsed } : {};
+}
 
 interface CodexTurnSnapshot {
   readonly turnStarted: boolean;
@@ -635,6 +656,7 @@ class CodexTurnParser {
   private toolCallCount = 0;
   private sessionMismatch = false;
   private sawErrorEvent = false;
+  private capacityReconnectCount = 0;
   private nonJson = '';
   private sessionId: string | undefined = undefined;
   private mismatchedSessionId: string | undefined = undefined;
@@ -651,6 +673,12 @@ class CodexTurnParser {
     readonly cwd: string;
     readonly requestedSessionId?: string | undefined;
     readonly onSessionMismatch?: ((observed: string) => void) | undefined;
+    readonly onCapacityReconnect?: ((info: {
+      readonly count: number;
+      readonly attemptNumber?: number | undefined;
+      readonly message: string;
+    }) => void) | undefined;
+    readonly onGenuineProgress?: (() => void) | undefined;
   }) {}
 
   push(line: string): void {
@@ -701,6 +729,11 @@ class CodexTurnParser {
     if (hasAlias(aliases, ['turn.completed', 'turn.complete', 'task.complete', 'task_complete'])) {
       this.turnStarted = true;
       this.streamComplete = true;
+      if (this.capacityReconnectCount > 0) {
+        this.capacityReconnectCount = 0;
+        this.sawErrorEvent = false;
+      }
+      this.opts.onGenuineProgress?.();
       const usage = readUsage(event.usage ?? event.token_usage);
       if (usage) this.usage = usage;
       const text = readText(event);
@@ -710,6 +743,11 @@ class CodexTurnParser {
     const item = asRecord(event.item);
     if (item) {
       this.turnStarted = true;
+      if (this.capacityReconnectCount > 0) {
+        this.capacityReconnectCount = 0;
+        this.sawErrorEvent = false;
+      }
+      this.opts.onGenuineProgress?.();
       const itemType = typeof item.type === 'string' ? item.type : '';
       const phase = itemPhase(aliases) ?? 'end';
       if (isToolType(itemType)) this.noteTool(canonicalType(itemType), this.itemId(item, event), phase);
@@ -717,6 +755,11 @@ class CodexTurnParser {
       this.collectFiles(item);
     } else if (rawType && isToolType(rawType)) {
       this.turnStarted = true;
+      if (this.capacityReconnectCount > 0) {
+        this.capacityReconnectCount = 0;
+        this.sawErrorEvent = false;
+      }
+      this.opts.onGenuineProgress?.();
       this.noteTool(canonicalType(rawType), this.itemId(event, event), legacyPhase(canonicalType(rawType)));
       this.collectFiles(event);
     }
@@ -810,7 +853,17 @@ class CodexTurnParser {
         : nested && typeof nested.message === 'string'
           ? nested.message
           : undefined;
-    if (message?.trim() && this.errors.length < 20) this.errors.push(message.trim().slice(0, 2_000));
+    const trimmedMessage = message?.trim();
+    if (trimmedMessage && this.errors.length < 20) this.errors.push(trimmedMessage.slice(0, 2_000));
+    const capacityReconnect = parseCapacityReconnect(trimmedMessage);
+    if (capacityReconnect !== undefined && trimmedMessage) {
+      this.capacityReconnectCount += 1;
+      this.opts.onCapacityReconnect?.({
+        count: this.capacityReconnectCount,
+        ...(capacityReconnect.attemptNumber !== undefined ? { attemptNumber: capacityReconnect.attemptNumber } : {}),
+        message: trimmedMessage,
+      });
+    }
     if (this.engineCode) return;
     for (const source of [nested, event]) {
       if (!source) continue;
@@ -978,6 +1031,10 @@ export class CodexExecDriver implements IEngineDriver {
     let pendingStop: string | undefined;
     let stderrTail = '';
     let idle: ReturnType<typeof setTimeout> | undefined;
+    let capacityStallTimer: ReturnType<typeof setTimeout> | undefined;
+    let capacityAbortMessage: string | undefined;
+    const reconnectLimit = Math.max(1, Math.trunc(this.deps.capacityReconnectLimit ?? DEFAULT_CODEX_CAPACITY_RECONNECT_LIMIT));
+    const reconnectGraceMs = Math.max(1, Math.trunc(this.deps.capacityReconnectGraceMs ?? DEFAULT_CODEX_CAPACITY_STALL_MS));
     let resolveResult: ((outcome: EngineAttemptOutcome) => void) = () => undefined;
     const result = new Promise<EngineAttemptOutcome>((resolve) => {
       resolveResult = resolve;
@@ -986,11 +1043,28 @@ export class CodexExecDriver implements IEngineDriver {
       if (idle !== undefined) clearTimeout(idle);
       idle = undefined;
     };
+    const clearCapacityTimer = (): void => {
+      if (capacityStallTimer !== undefined) clearTimeout(capacityStallTimer);
+      capacityStallTimer = undefined;
+    };
     const resolveOnce = (outcome: EngineAttemptOutcome): void => {
       if (settled) return;
       settled = true;
       clearIdle();
+      clearCapacityTimer();
       resolveResult(outcome);
+    };
+    const triggerCapacityOverloadAbort = (reasonMessage: string): void => {
+      if (phase !== 'running') return;
+      phase = 'capacity-overload';
+      capacityAbortMessage = reasonMessage;
+      clearIdle();
+      clearCapacityTimer();
+      if (proc) {
+        void proc.stop('codex capacity reconnect limit').catch(() => undefined);
+      } else {
+        pendingStop = 'codex capacity reconnect limit';
+      }
     };
     const parser = new CodexTurnParser({
       cwd: ctx.cwd,
@@ -1000,6 +1074,29 @@ export class CodexExecDriver implements IEngineDriver {
         resolveOnce(this.mismatchOutcome(parser.snapshot(), requested, observed, stderrTail));
         if (proc) void proc.stop('session id mismatch').catch(() => undefined);
         else pendingStop = 'session id mismatch';
+      },
+      onCapacityReconnect: ({ count, attemptNumber, message }) => {
+        if (phase !== 'running') return;
+        if (count >= reconnectLimit || (attemptNumber !== undefined && attemptNumber >= reconnectLimit)) {
+          triggerCapacityOverloadAbort(message);
+          return;
+        }
+        if (capacityStallTimer === undefined) {
+          capacityStallTimer = setTimeout(() => {
+            triggerCapacityOverloadAbort(message);
+          }, reconnectGraceMs);
+          if (
+            typeof capacityStallTimer === 'object' &&
+            capacityStallTimer !== null &&
+            'unref' in capacityStallTimer &&
+            typeof capacityStallTimer.unref === 'function'
+          ) {
+            capacityStallTimer.unref();
+          }
+        }
+      },
+      onGenuineProgress: () => {
+        clearCapacityTimer();
       },
     });
     const classifyFrom = (
@@ -1045,9 +1142,34 @@ export class CodexExecDriver implements IEngineDriver {
     };
     const onExit = (exit: ManagedProcessExit): void => {
       clearIdle();
+      clearCapacityTimer();
       const snap = parser.snapshot();
       if (phase === 'mismatch' || snap.sessionMismatch) {
         resolveOnce(this.mismatchOutcome(snap, requested, snap.mismatchedSessionId ?? 'unknown', stderrTail));
+        return;
+      }
+      if (phase === 'capacity-overload') {
+        const zeroSideEffects =
+          snap.toolCallCount === 0 && snap.modifiedFiles.length === 0 && !snap.finalAnswer?.trim();
+        const evidence: SideEffectEvidence = zeroSideEffects
+          ? { kind: 'rejected_before_turn', tool_call_count: 0, stream_complete: false }
+          : sideEffect(snap.turnStarted, snap.streamComplete, snap.toolCallCount);
+        const detailLine = firstLine(capacityAbortMessage ?? snap.errorMessages.join('\n'));
+        const classified = makeClassification(
+          'OVERLOAD',
+          detailLine ? `Codex OVERLOAD: ${detailLine}` : 'Codex OVERLOAD: model is at capacity.',
+          evidence,
+          snap.engineCode ?? 'overloaded',
+          undefined,
+        );
+        resolveOnce(
+          failureOutcome(
+            classified,
+            snap,
+            adoptableSession(requested, snap.sessionId),
+            zeroSideEffects ? false : madeProgress(requested, snap),
+          ),
+        );
         return;
       }
       if (
@@ -1083,7 +1205,7 @@ export class CodexExecDriver implements IEngineDriver {
         onStdoutLine: (line) => {
           parser.push(line);
           this.observe(ctx, 'stdout', line);
-          if (phase === 'running') armIdle();
+          if (phase === 'running' && !CAPACITY_RECONNECT_RE.test(line)) armIdle();
         },
         onStderrLine: (line) => {
           stderrTail = `${stderrTail}${line}\n`.slice(-16_384);
@@ -1109,11 +1231,12 @@ export class CodexExecDriver implements IEngineDriver {
       stop: async (reason?: string): Promise<void> => {
         if (phase === 'running') phase = 'caller-stop';
         clearIdle();
+        clearCapacityTimer();
         try {
           await active.stop(reason);
         } catch (error) {
           resolveOnce(classifyFrom(undefined, {
-            stoppedByCaller: phase !== 'mismatch' && phase !== 'idle',
+            stoppedByCaller: phase !== 'mismatch' && phase !== 'idle' && phase !== 'capacity-overload',
             timedOut: phase === 'idle',
             ...(reason !== undefined ? { stopReason: reason } : {}),
             message: messageOf(error),
