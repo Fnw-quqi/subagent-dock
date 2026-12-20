@@ -41,6 +41,7 @@ interface DriverScript {
   readonly finalAnswer?: string;
   readonly sessionId?: string;
   readonly logLines?: readonly string[];
+  readonly release?: Promise<void>;
 }
 
 /** Without a script the driver answers "finished" after durationMs, logs nothing and reports no session. */
@@ -81,15 +82,24 @@ function fakeScriptedDriver(
       for (const line of script.logLines ?? []) {
         ctx.onLog?.({ ts: new Date().toISOString(), stream: 'stdout', text: line });
       }
-      const timer = setTimeout(() => finish(true), durationMs);
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        finish(ok);
+      };
+      const timer = script.release
+        ? undefined
+        : setTimeout(() => done(true), durationMs);
+      if (script.release) void script.release.then(() => done(true));
       return {
         fingerprint: { pid: 2_000_000_000, process_start_time: Date.now() },
         logPaths: ctx.logPaths,
         result,
         async stop() {
           stopped.push(ctx.jobId);
-          clearTimeout(timer);
-          finish(false);
+          if (timer !== undefined) clearTimeout(timer);
+          done(false);
         },
       };
     },
@@ -290,7 +300,10 @@ describe('MCP bridge over linked transports and a loopback daemon', () => {
   }
 
   it('notifications/cancelled aborts the wait RPC but the job still succeeds', async (t) => {
-    const { client, rpc, homeDir, stopped } = await bridge(t, 'dsh', {}, 300);
+    let releaseJob!: () => void;
+    const release = new Promise<void>((resolve) => { releaseJob = resolve; });
+    t.after(() => releaseJob());
+    const { client, rpc, homeDir, stopped } = await bridge(t, 'dsh', {}, 0, ['dsh', 'codex'], { release });
     const jobId = await runningJob(t, client, homeDir);
     const args = { job_ids: [jobId], wait_timeout_sec: 5 };
     const wait = t.mock.method(rpc, 'waitInternal');
@@ -308,6 +321,7 @@ describe('MCP bridge over linked transports and a loopback daemon', () => {
       assert.match(error.message, /AbortError/);
       return true;
     });
+    releaseJob();
     const result = success(await call(client, 'sadock_wait', args));
     assert.equal(wait.mock.calls[0]?.arguments[1]?.aborted, true);
     assert.deepEqual(stopped, []);

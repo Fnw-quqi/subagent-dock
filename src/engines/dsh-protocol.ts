@@ -1,4 +1,4 @@
-import { isAbsolute, resolve } from 'node:path';
+import { posix, win32 } from 'node:path';
 import { parseDocument } from 'yaml';
 import type { DiscoveredModelDescriptor, EngineModelCatalog } from '../shared/contracts.js';
 import type { SadockErrorCode } from '../shared/errors.js';
@@ -257,11 +257,31 @@ export function isDshEditToolName(rawName: unknown): boolean {
   return EDIT_TOOLS.has(norm(rawName));
 }
 
+// A session or archive can come from a different OS than the reader.
+function isWindowsPath(path: string): boolean {
+  return win32.isAbsolute(path) && (!path.startsWith('/') || path.startsWith('//'));
+}
+
+export function isCrossPlatformAbsolutePath(path: string): boolean {
+  return posix.isAbsolute(path) || win32.isAbsolute(path);
+}
+
+const WINDOWS_DRIVE_RELATIVE_RE = /^([A-Za-z]):(?![\\/])/;
+
 export function normalizeModifiedPath(rawPath: string | undefined, cwd?: string | undefined): string | undefined {
   const trimmed = str(rawPath);
   if (trimmed === undefined || trimmed === '.') return undefined;
-  if (isAbsolute(trimmed)) return trimmed;
-  return cwd ? resolve(cwd, trimmed) : trimmed;
+  const driveRelative = WINDOWS_DRIVE_RELATIVE_RE.exec(trimmed);
+  if (driveRelative) {
+    if (cwd && isWindowsPath(cwd) && cwd[0]?.toLowerCase() === driveRelative[1]?.toLowerCase() && cwd[1] === ':') {
+      return win32.resolve(cwd, trimmed.slice(2));
+    }
+    return win32.normalize(trimmed);
+  }
+  if (posix.isAbsolute(trimmed) && !isWindowsPath(trimmed)) return posix.normalize(trimmed);
+  if (cwd && isWindowsPath(cwd)) return win32.resolve(cwd, trimmed);
+  if (isWindowsPath(trimmed)) return win32.normalize(trimmed);
+  return cwd ? posix.resolve(cwd, trimmed) : trimmed;
 }
 
 /** Extracts target paths from DSH `apply_patch` input (`*** Update File: ...`) or its completion summary banner. */
@@ -334,7 +354,7 @@ export function parseDshJsonLine(state: DshStreamState, line: string): DshStream
   if (isValidDshSessionId(sessionId)) state.session_id ??= sessionId;
   if (type === 'session') {
     const sessionCwd = str(pick(view, 'cwd', 'workdir', 'workingdirectory'));
-    if (sessionCwd !== undefined && isAbsolute(sessionCwd)) state.cwd ??= sessionCwd;
+    if (sessionCwd !== undefined && isCrossPlatformAbsolutePath(sessionCwd)) state.cwd ??= sessionCwd;
   }
   if (phase === 'turnstart' || phase === 'stepstart') state.turn_started = true;
   for (const key of PATH_KEYS) {

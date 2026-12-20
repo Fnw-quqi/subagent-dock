@@ -1,9 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { createZstdDecompress } from 'node:zlib';
-import { isAbsolute } from 'node:path';
 import type { TokenUsageSummary } from '../shared/types.js';
 import type { IZstdArchiveVerifier, ZstdArchiveVerifyResult, ZstdVerifyOptions } from './contracts.js';
-import { extractApplyPatchPaths, isDshEditToolName, normalizeModifiedPath } from './dsh-protocol.js';
+import { extractApplyPatchPaths, isCrossPlatformAbsolutePath, isDshEditToolName, normalizeModifiedPath } from './dsh-protocol.js';
 import { Xxh64 } from './xxh64.js';
 
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
@@ -238,7 +237,7 @@ class DshJsonl {
     const session = entry.session_id ?? entry.sessionId ?? (entry.type === 'session' ? entry.id : undefined);
     if (typeof session === 'string' && session) this.sessionId = session;
     const rawCwd = entry.cwd ?? data?.cwd;
-    if (typeof rawCwd === 'string' && isAbsolute(rawCwd.trim())) this.cwd ??= rawCwd.trim();
+    if (typeof rawCwd === 'string' && isCrossPlatformAbsolutePath(rawCwd.trim())) this.cwd ??= rawCwd.trim();
     const files = entry.modified_files ?? entry.modifiedFiles;
     if (Array.isArray(files)) {
       for (const file of files) {

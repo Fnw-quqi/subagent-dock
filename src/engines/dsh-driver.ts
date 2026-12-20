@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Document, isMap, isScalar, isSeq, parseDocument, YAMLSeq, type YAMLMap } from 'yaml';
 import type { EngineAttemptContext, EngineAttemptOutcome, EngineModelCatalog, IEngineDriver, RunningAttemptHandle } from '../shared/contracts.js';
 import { createSadockError, type SadockErrorCode } from '../shared/errors.js';
 import type { EngineProbeInfo, SideEffectEvidence } from '../shared/index.js';
 import type { IBinaryDiscovery, IProcessRunner, IZstdArchiveVerifier, ManagedProcessExit, ManagedProcessHandle } from './contracts.js';
-import { classifyDshError, createDshStreamState, isValidDshSessionId, parseDshDumpConfig, parseDshJsonLine, type DshStreamState } from './dsh-protocol.js';
+import { classifyDshError, createDshStreamState, isCrossPlatformAbsolutePath, isValidDshSessionId, normalizeModifiedPath, parseDshDumpConfig, parseDshJsonLine, type DshStreamState } from './dsh-protocol.js';
 
 const ARCHIVE_NAME = 'session.v4.jsonl.zstd';
 type ProbeOptions = Parameters<IEngineDriver['probe']>[0];
@@ -79,7 +79,7 @@ export class DshHeadlessDriver implements IEngineDriver {
     const binary = binaryPathOf(await this.binaryDiscovery.discover('dsh', { binOverride: ctx.engineBinOverride })) ?? ctx.engineBinOverride;
     if (binary === undefined) throw createSadockError('ENGINE_UNAVAILABLE', 'dsh binary path was not discovered');
     const state = createDshStreamState();
-    if (isAbsolute(ctx.cwd)) state.cwd = ctx.cwd;
+    if (isCrossPlatformAbsolutePath(ctx.cwd)) state.cwd = ctx.cwd;
     const patchPath = await this.writeAttemptPatch(binary, ctx);
     const onLine = (stream: 'stdout' | 'stderr', line: string): void => {
       parseDshJsonLine(state, line);
@@ -118,7 +118,7 @@ export class DshHeadlessDriver implements IEngineDriver {
       const verified = archive?.verified === true && archiveSessionMatches;
       const answer = state.final_answer ?? (verified ? archive?.final_answer : undefined) ?? (state.draft_answer.trim() || undefined);
       const raw = [state.error_text, exit.stderrTail].filter(Boolean).join('\n') || exit.stdoutTail;
-      const normalizeFile = (p: string): string => (isAbsolute(p) || !state.cwd ? p : resolve(state.cwd, p));
+      const normalizeFile = (p: string): string => normalizeModifiedPath(p, state.cwd) ?? p;
       const modified = [...new Set([...state.modified_files, ...(verified ? archive?.modified_files ?? [] : [])].map(normalizeFile))];
       const evidence: SideEffectEvidence = archive !== undefined && !verified
         ? { kind: 'none', tool_call_count: Math.max(state.tool_call_count, archive.tool_call_count), stream_complete: false }
