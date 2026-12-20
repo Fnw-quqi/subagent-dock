@@ -388,24 +388,31 @@ process.stdin.on('end', () => {
 
   const streamOut = join(dir, 'stream.out');
   const streamErr = join(dir, 'stream.err');
+  const streamRelease = join(dir, 'stream.release');
   const stream = join(dir, 'stream.js');
   await writeExec(stream, `
+const fs = require('node:fs');
+const releaseFile = process.argv[2];
 process.stdout.write('OUT-PART-1\\n');
 process.stderr.write('ERR-PART-1\\n');
-setTimeout(() => {
+const deadline = Date.now() + 8_000;
+const timer = setInterval(() => {
+  if (!fs.existsSync(releaseFile) && Date.now() < deadline) return;
+  clearInterval(timer);
   process.stdout.write('OUT-PART-2\\n');
   process.stderr.write('ERR-PART-2\\n');
   process.exit(0);
-}, 350);
+}, 20);
 `);
   const streamHandle = await runner.spawn({
-    command: process.execPath, args: [stream], cwd: dir,
+    command: process.execPath, args: [stream, streamRelease], cwd: dir,
     logPaths: { stdout: streamOut, stderr: streamErr },
   });
   box.pid(streamHandle.pid);
-  await untilText(streamOut, 'OUT-PART-1');
-  await untilText(streamErr, 'ERR-PART-1');
+  await untilText(streamOut, 'OUT-PART-1', 5_000);
+  await untilText(streamErr, 'ERR-PART-1', 5_000);
   assert.equal(alive(streamHandle.pid), true, 'first chunk must land before the process exits');
+  await writeFile(streamRelease, 'go\n');
   await streamHandle.exit;
   assert.equal(await readFile(streamOut, 'utf8'), 'OUT-PART-1\nOUT-PART-2\n');
   assert.equal(await readFile(streamErr, 'utf8'), 'ERR-PART-1\nERR-PART-2\n');

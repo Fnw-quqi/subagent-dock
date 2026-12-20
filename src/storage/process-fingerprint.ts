@@ -44,6 +44,26 @@ async function windowsIsRunning(pid: number): Promise<boolean> {
   });
 }
 
+let cachedBootId: string | undefined;
+
+async function readBootIdOnce(): Promise<string | undefined> {
+  if (cachedBootId !== undefined) return cachedBootId;
+  let value: string | undefined;
+  if (process.platform === 'linux') {
+    try {
+      value = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim() || undefined;
+    } catch {
+      value = undefined;
+    }
+  } else if (process.platform === 'darwin') {
+    value = (await run('/usr/sbin/sysctl', ['-n', 'kern.boottime'])) || undefined;
+  } else if (process.platform === 'win32') {
+    value = await windowsBootId();
+  }
+  if (value !== undefined) cachedBootId = value;
+  return value;
+}
+
 const defaultInspector: ProcessInspector = {
   async getProcessStartTime(pid) {
     if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
@@ -66,21 +86,8 @@ const defaultInspector: ProcessInspector = {
     if (process.platform === 'win32') return windowsProcessStartTime(pid);
     return undefined;
   },
-  async getBootId() {
-    if (process.platform === 'linux') {
-      try {
-        const value = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
-        return value || undefined;
-      } catch {
-        return undefined;
-      }
-    }
-    if (process.platform === 'darwin') {
-      const value = await run('/usr/sbin/sysctl', ['-n', 'kern.boottime']);
-      return value || undefined;
-    }
-    if (process.platform === 'win32') return windowsBootId();
-    return undefined;
+  getBootId() {
+    return readBootIdOnce();
   },
   async isProcessRunning(pid) {
     if (!Number.isSafeInteger(pid) || pid <= 0) return false;

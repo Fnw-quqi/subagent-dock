@@ -147,8 +147,8 @@ public static class SadockJob {
  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr handle);
  public static bool Configure(IntPtr job) { var info = new ExtendedLimit(); info.BasicLimitInformation.LimitFlags = 0x2000; return SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf(typeof(ExtendedLimit))); }
- public static Task Pump(Stream input, Stream output) { return Task.Run(() => input.CopyTo(output)); }
- public static Task PumpInput(Stream input, Stream output, TextWriter closeAfter) { return Task.Run(() => { try { input.CopyTo(output); } catch {} finally { closeAfter.Close(); } }); }
+ public static Task Pump(Stream input, Stream output) { return Task.Run(() => { var buf = new byte[4096]; int n; while ((n = input.Read(buf, 0, buf.Length)) > 0) { output.Write(buf, 0, n); output.Flush(); } }); }
+ public static Task PumpInput(Stream input, Stream output, TextWriter closeAfter) { return Task.Run(() => { try { var buf = new byte[4096]; int n; while ((n = input.Read(buf, 0, buf.Length)) > 0) { output.Write(buf, 0, n); output.Flush(); } } catch {} finally { closeAfter.Close(); } }); }
 }
 '@
   $job = [SadockJob]::CreateJobObject([IntPtr]::Zero, $null)
