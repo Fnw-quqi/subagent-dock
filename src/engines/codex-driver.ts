@@ -1047,19 +1047,22 @@ export class CodexExecDriver implements IEngineDriver {
       if (capacityStallTimer !== undefined) clearTimeout(capacityStallTimer);
       capacityStallTimer = undefined;
     };
+    // Either deadline can be the only event keeping a pending attempt alive.
+    const clearTimers = (): void => {
+      clearIdle();
+      clearCapacityTimer();
+    };
     const resolveOnce = (outcome: EngineAttemptOutcome): void => {
       if (settled) return;
       settled = true;
-      clearIdle();
-      clearCapacityTimer();
+      clearTimers();
       resolveResult(outcome);
     };
     const triggerCapacityOverloadAbort = (reasonMessage: string): void => {
       if (phase !== 'running') return;
       phase = 'capacity-overload';
       capacityAbortMessage = reasonMessage;
-      clearIdle();
-      clearCapacityTimer();
+      clearTimers();
       if (proc) {
         void proc.stop('codex capacity reconnect limit').catch(() => undefined);
       } else {
@@ -1085,14 +1088,6 @@ export class CodexExecDriver implements IEngineDriver {
           capacityStallTimer = setTimeout(() => {
             triggerCapacityOverloadAbort(message);
           }, reconnectGraceMs);
-          if (
-            typeof capacityStallTimer === 'object' &&
-            capacityStallTimer !== null &&
-            'unref' in capacityStallTimer &&
-            typeof capacityStallTimer.unref === 'function'
-          ) {
-            capacityStallTimer.unref();
-          }
         }
       },
       onGenuineProgress: () => {
@@ -1121,13 +1116,13 @@ export class CodexExecDriver implements IEngineDriver {
     };
     const armIdle = (): void => {
       const timeout = ctx.streamIdleTimeoutMs;
-      if (timeout === undefined || timeout <= 0) return;
-      if (idle !== undefined) clearTimeout(idle);
+      const active = proc;
+      if (!active || timeout === undefined || timeout <= 0) return;
+      clearIdle();
       idle = setTimeout(() => {
         if (phase !== 'running') return;
         phase = 'idle';
-        const active = proc;
-        if (!active) return;
+        clearTimers();
         void active.stop('stream idle timeout').catch((error: unknown) => {
           resolveOnce(classifyFrom(undefined, {
             timedOut: true,
@@ -1136,13 +1131,9 @@ export class CodexExecDriver implements IEngineDriver {
           }));
         });
       }, timeout);
-      if (typeof idle === 'object' && idle !== null && 'unref' in idle && typeof idle.unref === 'function') {
-        idle.unref();
-      }
     };
     const onExit = (exit: ManagedProcessExit): void => {
-      clearIdle();
-      clearCapacityTimer();
+      clearTimers();
       const snap = parser.snapshot();
       if (phase === 'mismatch' || snap.sessionMismatch) {
         resolveOnce(this.mismatchOutcome(snap, requested, snap.mismatchedSessionId ?? 'unknown', stderrTail));
@@ -1203,17 +1194,22 @@ export class CodexExecDriver implements IEngineDriver {
         ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
         killGraceMs: 2_000,
         onStdoutLine: (line) => {
+          if (settled) return;
           parser.push(line);
           this.observe(ctx, 'stdout', line);
           if (phase === 'running' && !CAPACITY_RECONNECT_RE.test(line)) armIdle();
         },
         onStderrLine: (line) => {
+          if (settled) return;
           stderrTail = `${stderrTail}${line}\n`.slice(-16_384);
           this.observe(ctx, 'stderr', line);
           if (phase === 'running') armIdle();
         },
       });
     } catch (error) {
+      // Buffered output may already have armed the capacity deadline during spawn.
+      settled = true;
+      clearTimers();
       if (error instanceof SadockError) throw error;
       const missing = error instanceof Error && 'code' in error && (error as NodeJS.ErrnoException).code === 'ENOENT';
       throw new SadockError(missing ? 'ENGINE_UNAVAILABLE' : 'TRANSPORT', messageOf(error), { cause: error });
@@ -1230,8 +1226,7 @@ export class CodexExecDriver implements IEngineDriver {
       result,
       stop: async (reason?: string): Promise<void> => {
         if (phase === 'running') phase = 'caller-stop';
-        clearIdle();
-        clearCapacityTimer();
+        clearTimers();
         try {
           await active.stop(reason);
         } catch (error) {

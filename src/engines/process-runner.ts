@@ -127,6 +127,7 @@ function bufferChildOutput(child: ChildProcess): PendingChildCapture {
 }
 
 const WINDOWS_JOB_WRAPPER = String.raw`
+$ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 $payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__SADOCK_PAYLOAD__')) | ConvertFrom-Json
 $job = [IntPtr]::Zero
@@ -193,6 +194,24 @@ $copyIn = [SadockJob]::PumpInput($stdin, $proc.StandardInput.BaseStream, $proc.S
 $copyOut = [SadockJob]::Pump($proc.StandardOutput.BaseStream, $stdout)
 $copyErr = [SadockJob]::Pump($proc.StandardError.BaseStream, $stderr)
 $proc.WaitForExit()
+if (-not $useJob) {
+  try {
+    $pending = New-Object 'System.Collections.Generic.Queue[int]'
+    $descendants = New-Object 'System.Collections.Generic.HashSet[int]'
+    $pending.Enqueue($proc.Id)
+    while ($pending.Count -gt 0) {
+      $parentId = $pending.Dequeue()
+      $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $parentId" -ErrorAction SilentlyContinue
+      foreach ($childProcess in $children) {
+        $childId = [int]$childProcess.ProcessId
+        if ($childId -ne $PID -and $descendants.Add($childId)) { $pending.Enqueue($childId) }
+      }
+    }
+    foreach ($descendantId in $descendants) {
+      Stop-Process -Id $descendantId -Force -ErrorAction SilentlyContinue
+    }
+  } catch { }
+}
 if ($job -ne [IntPtr]::Zero) { [void][SadockJob]::CloseHandle($job); $job = [IntPtr]::Zero }
 try { $copyOut.Wait(); $copyErr.Wait(); $copyIn.Wait() } catch {}
 $code = $proc.ExitCode
@@ -317,7 +336,9 @@ export class CrossPlatformProcessRunner implements IProcessRunner {
     if (windows) {
       try {
         const encoded = quotePowerShellPayload(spec.command, spec.args, spec.cwd, spec.env ?? {});
-        child = crossSpawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], options);
+        child = crossSpawn('powershell.exe', [
+          '-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', encoded,
+        ], options);
         const pending = bufferChildOutput(child);
         const state = await this.#waitForWindowsHandshake(child);
         if (state) {

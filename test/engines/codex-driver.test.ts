@@ -210,13 +210,19 @@ test('auto uses stdin for long or multiline prompts even without a Windows shim'
 });
 
 test('Codex isolation overrides precede resume and preserve default pure argv plans', () => {
-  const plain = buildCodexExecArgs({ ...ctx, sessionId: session });
+  const plain = buildCodexExecArgs({ ...ctx, sessionId: session }, { platform: 'darwin' });
   assert.deepEqual(plain.args, ['exec', ...guards('read-only'), '--json', '--model', ctx.model, 'resume', session, ctx.prompt]);
-  const isolated = buildCodexExecArgs({ ...ctx, sessionId: session }, { isolateConfig: true });
+  assert.equal(plain.stdinText, undefined);
+  const isolated = buildCodexExecArgs({ ...ctx, sessionId: session }, { isolateConfig: true, platform: 'darwin' });
   assert.deepEqual(isolated.args, [
     'exec', ...isolatedGuards('read-only'), '--json', '--model', ctx.model, 'resume', session, ctx.prompt,
   ]);
+  assert.equal(isolated.stdinText, undefined);
   assert.ok(isolated.args.indexOf('mcp_servers={}') < isolated.args.indexOf('resume'));
+  const windows = buildCodexExecArgs({ ...ctx, sessionId: session }, { isolateConfig: true, platform: 'win32' });
+  assert.deepEqual(windows.args.slice(0, -1), isolated.args.slice(0, -1));
+  assert.equal(windows.args.at(-1), '-');
+  assert.equal(windows.stdinText, ctx.prompt);
   const probeArgs = buildCodexProbeArgs(session);
   assert.ok(probeArgs.includes('notify=[]'));
   assert.ok(probeArgs.includes('mcp_servers={}'));

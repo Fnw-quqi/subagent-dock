@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { constants as fsConstants } from 'node:fs';
 import { access, chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { constants as zlibConstants, zstdCompressSync } from 'node:zlib';
 import { parse as parseYaml } from 'yaml';
@@ -21,6 +21,7 @@ import {
   DefaultBinaryDiscovery,
   DshHeadlessDriver,
   DshZstdArchiveVerifier,
+  normalizeModifiedPath,
   parseDshDumpConfig,
   parseDshJsonLine,
   type DiscoveredBinaryInfo,
@@ -90,6 +91,13 @@ function shVersion(line: string): string {
   return `#!/bin/sh\nprintf '%s\\n' ${JSON.stringify(line)}\n`;
 }
 
+async function writeVersionCommand(path: string, line: string): Promise<string> {
+  const commandPath = process.platform === 'win32' ? `${path}.cmd` : path;
+  const body = process.platform === 'win32' ? `@echo off\r\necho ${line}\r\n` : shVersion(line);
+  await writeExec(commandPath, body);
+  return commandPath;
+}
+
 async function waitForFile(path: string, ms = 3_000): Promise<string> {
   const start = Date.now();
   for (;;) {
@@ -149,13 +157,15 @@ test('DefaultBinaryDiscovery: DSH_BIN/CODEX_BIN beat binOverride, PATH, bundle, 
   const box = workspace(t);
   const dir = await box.dir();
   const discovery = new DefaultBinaryDiscovery();
-  const envDsh = await writeExec(join(dir, 'env-dsh'), shVersion('env-dsh 3.1.4')).then(() => join(dir, 'env-dsh'));
-  const cfgDsh = await writeExec(join(dir, 'cfg-dsh'), shVersion('cfg-dsh 2.0.0')).then(() => join(dir, 'cfg-dsh'));
+  const spacedDir = join(dir, 'bin with spaces');
+  const envDsh = await writeVersionCommand(join(spacedDir, 'env-dsh'), 'env-dsh 3.1.4');
+  const cfgDsh = await writeVersionCommand(join(spacedDir, 'cfg-dsh'), 'cfg-dsh 2.0.0');
   const pathDir = join(dir, 'path');
-  const pathDsh = await writeExec(join(pathDir, 'dsh'), shVersion('path-dsh 1.0.0')).then(() => join(pathDir, 'dsh'));
-  await writeExec(join(pathDir, 'dsh.cmd'), shVersion('path-dsh 1.0.0'));
-  const envCodex = await writeExec(join(dir, 'env-codex'), shVersion('env-codex 0.9.1')).then(() => join(dir, 'env-codex'));
+  const pathDsh = await writeVersionCommand(join(pathDir, 'dsh'), 'path-dsh 1.0.0');
+  if (process.platform !== 'win32') await writeExec(join(pathDir, 'dsh.cmd'), '@echo off\r\necho path-dsh 1.0.0\r\n');
+  const envCodex = await writeVersionCommand(join(spacedDir, 'env-codex'), 'env-codex 0.9.1');
   const stale = join(dir, 'does-not-exist');
+  // Non-executable on POSIX (0o644) and lacks a Windows PATHEXT extension on win32.
   const noexec = join(dir, 'noexec-dsh');
   await writeFile(noexec, shVersion('noexec'), { mode: 0o644 });
   const asDir = join(dir, 'dsh-directory');
@@ -190,7 +200,7 @@ test('DefaultBinaryDiscovery: DSH_BIN/CODEX_BIN beat binOverride, PATH, bundle, 
 
   const pathHit = await discovery.discover('dsh', {
     binOverride: stale,
-    env: { PATH: `${pathDir}:/no/such/bin`, DSH_BIN: noexec, CODEX_BIN: '' },
+    env: { PATH: [pathDir, join(dir, 'no-such-bin')].join(delimiter), DSH_BIN: noexec, CODEX_BIN: '' },
   });
   assert.equal(pathHit.source, 'path');
   assert.equal(pathHit.resolved_bin, pathDsh);
@@ -216,7 +226,7 @@ test('DefaultBinaryDiscovery: DSH_BIN/CODEX_BIN beat binOverride, PATH, bundle, 
 
   // Bundle is only reachable once env, override and PATH are absent. Win32 roots are injectable.
   const local = join(dir, 'Local');
-  const bundle = await writeExec(join(local, 'Programs', 'dsh.cmd'), shVersion('bundle-dsh 8.8.8'))
+  const bundle = await writeExec(join(local, 'Programs', 'dsh.cmd'), '@echo off\r\necho bundle-dsh 8.8.8\r\n')
     .then(() => join(local, 'Programs', 'dsh.cmd'));
   const bundleOnly = await discovery.discover('dsh', {
     platform: 'win32',
@@ -225,9 +235,10 @@ test('DefaultBinaryDiscovery: DSH_BIN/CODEX_BIN beat binOverride, PATH, bundle, 
       PATH: join(dir, 'empty-path'), DSH_BIN: '', PATHEXT: '.COM;.EXE;.BAT;.CMD',
       LOCALAPPDATA: local, PROGRAMFILES: join(dir, 'pf'), APPDATA: join(dir, 'roaming'),
     },
+    ...(process.platform === 'win32' ? {} : { probeVersion: false }),
   });
   assert.equal(bundleOnly.source, 'bundle');
-  assert.equal(bundleOnly.version, 'bundle-dsh 8.8.8');
+  assert.equal(bundleOnly.version, process.platform === 'win32' ? 'bundle-dsh 8.8.8' : undefined);
   assert.equal(bundleOnly.resolved_bin, bundle);
   assert.equal('binary_path' in bundleOnly, false);
   assert.equal(bundleOnly.binary_mtime_ms, (await stat(bundle)).mtimeMs);
@@ -238,9 +249,11 @@ test('DefaultBinaryDiscovery: DSH_BIN/CODEX_BIN beat binOverride, PATH, bundle, 
       PATH: pathDir, DSH_BIN: '', PATHEXT: '.EXE;.CMD;.BAT',
       LOCALAPPDATA: local, PROGRAMFILES: join(dir, 'pf'), APPDATA: join(dir, 'roaming'),
     },
+    ...(process.platform === 'win32' ? {} : { probeVersion: false }),
   });
   assert.equal(pathBeatsBundle.source, 'path');
-  assert.equal(pathBeatsBundle.version, 'path-dsh 1.0.0');
+  assert.equal(pathBeatsBundle.version, process.platform === 'win32' ? 'path-dsh 1.0.0' : undefined);
+  assert.equal(pathBeatsBundle.resolved_bin, join(pathDir, 'dsh.cmd'));
 });
 
 test('CrossPlatformProcessRunner.stop kills the detached grandchild, not only the leader', async (t) => {
@@ -279,10 +292,15 @@ setInterval(() => {}, 1e9);
   box.pid(parent.mid);
   box.pid(grand.grand);
   assert.equal(handle.pid, parent.parent);
-  assert.equal(handle.cleanupStrategy, 'posix-pgid');
+  if (process.platform === 'win32') {
+    assert.ok(['win32-job-object', 'win32-taskkill'].includes(handle.cleanupStrategy));
+  } else {
+    assert.equal(handle.cleanupStrategy, 'posix-pgid');
+  }
   assert.equal(alive(parent.parent) && alive(parent.mid) && alive(grand.grand), true);
   await handle.stop('red-team');
   await handle.exit;
+  if (process.platform === 'win32') await delay(250);
   assert.equal(alive(parent.parent), false, 'process-group leader survived stop()');
   assert.equal(alive(parent.mid), false, 'in-group child survived stop()');
   assert.equal(alive(grand.grand), false, 'detached grandchild was orphaned by stop()');
@@ -310,7 +328,16 @@ process.exit(0);
   box.pid(grand);
   await handle.exit;
   assert.equal(alive(handle.pid), false);
-  assert.equal(alive(grand), true, 'precondition: grandchild outlived the leader and still occupies the process group');
+  if (process.platform !== 'win32') {
+    assert.equal(alive(grand), true, 'precondition: grandchild outlived the leader and still occupies the process group');
+  } else {
+    assert.ok(['win32-job-object', 'win32-taskkill'].includes(handle.cleanupStrategy));
+    if (handle.cleanupStrategy === 'win32-job-object') {
+      const deadline = Date.now() + 2_000;
+      while (alive(grand) && Date.now() < deadline) await delay(20);
+      assert.equal(alive(grand), false, 'closing the Job Object should reap the grandchild when the leader exits');
+    }
+  }
   await handle.stop('leader-already-exited');
   await delay(200);
   assert.equal(alive(grand), false, 'stop() returned without killing the orphaned grandchild');
@@ -394,14 +421,21 @@ setInterval(() => {}, 1e9);
   const hangErr = join(dir, 'hang.err');
   const hangHandle = await runner.spawn({
     command: process.execPath, args: [hang], cwd: dir,
-    timeoutMs: 200, killGraceMs: 200,
+    timeoutMs: process.platform === 'win32' ? 600 : 200, killGraceMs: 200,
     logPaths: { stdout: hangOut, stderr: hangErr },
   });
   box.pid(hangHandle.pid);
   const hangExit = await hangHandle.exit;
   assert.equal(hangExit.timedOut, true);
   assert.equal(hangExit.stoppedByCaller, false);
-  assert.equal(hangExit.signal, 'SIGKILL');
+  if (process.platform === 'win32') {
+    assert.ok(
+      hangExit.signal === 'SIGTERM' || hangExit.signal === 'SIGKILL' || (hangExit.exitCode !== null && hangExit.exitCode !== 0),
+      `expected forced Windows termination, got exitCode=${String(hangExit.exitCode)} signal=${String(hangExit.signal)}`,
+    );
+  } else {
+    assert.equal(hangExit.signal, 'SIGKILL');
+  }
   assert.equal(alive(hangHandle.pid), false);
   assert.match(await readFile(hangOut, 'utf8'), /alive/);
   assert.match(await readFile(hangErr, 'utf8'), /err-alive/);
@@ -733,7 +767,7 @@ test('streamIdleTimeoutMs patch is removed after success, spawn failure, and tim
       const originalProviders = original.providers as Record<string, Record<string, unknown>>;
       assert.deepEqual(idleProviders.deepseek?.models, originalProviders.deepseek?.models);
       assert.equal(idleProviders.deepseek?.streamIdleTimeoutMs, 1500);
-      assert.equal(((await stat(patch ?? '')).mode & 0o777), 0o600);
+      if (process.platform !== 'win32') assert.equal(((await stat(patch ?? '')).mode & 0o777), 0o600);
       throw new Error('spawn exploded');
     },
   }, new DshZstdArchiveVerifier());
@@ -1022,6 +1056,17 @@ process.exit(0);
 
 test('DSH apply_patch modified_files extraction works in both live JSONL stream and .zstd session archives without git-status false positives', async () => {
   const cwd = '/Users/example/project';
+  const windowsCwd = String.raw`C:\Users\example\project`;
+  assert.equal(normalizeModifiedPath('src/ui/views/channels-view.tsx', windowsCwd),
+    String.raw`C:\Users\example\project\src\ui\views\channels-view.tsx`);
+  assert.equal(normalizeModifiedPath(String.raw`src\ui\views\channels-view.tsx`, windowsCwd),
+    String.raw`C:\Users\example\project\src\ui\views\channels-view.tsx`);
+  assert.equal(normalizeModifiedPath('C:/Users/example/project/src/ui/views/channels-view.tsx', windowsCwd),
+    String.raw`C:\Users\example\project\src\ui\views\channels-view.tsx`);
+  assert.equal(normalizeModifiedPath('C:src/ui/views/channels-view.tsx', windowsCwd),
+    String.raw`C:\Users\example\project\src\ui\views\channels-view.tsx`);
+  assert.equal(normalizeModifiedPath('D:relative.ts', windowsCwd), 'D:relative.ts');
+  assert.equal(normalizeModifiedPath('/Users/example/project/src/file.ts', windowsCwd), '/Users/example/project/src/file.ts');
   const streamState = createDshStreamState();
   for (const event of [
     { type: 'session', sessionId: 'session-patch-1', cwd },
@@ -1085,4 +1130,10 @@ test('DSH apply_patch modified_files extraction works in both live JSONL stream 
   const verified = await verifier.verifyBuffer(zstdBuffer);
   assert.equal(verified.verified, true);
   assert.deepEqual(verified.modified_files, [`${cwd}/src/engines/dsh-protocol.ts`]);
+});
+
+test('Windows PowerShell wrapper explicitly uses text output to keep stderr free of CLIXML progress records', async () => {
+  const source = await readFile(new URL('../../../src/engines/process-runner.ts', import.meta.url), 'utf8');
+  assert.match(source, /\$ProgressPreference = 'SilentlyContinue'/);
+  assert.match(source, /'-OutputFormat', 'Text', '-EncodedCommand'/);
 });
