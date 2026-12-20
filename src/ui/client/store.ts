@@ -9,6 +9,7 @@ import {
   type AppConfigView,
   type AppJobActionType,
   type AppSnapshot,
+  type DashboardLayoutMode,
   type DashboardState,
   type DashboardTab,
   type EngineKind,
@@ -53,6 +54,13 @@ const emptyInspector = (): InspectorState => ({
   hasMore: false,
   modifiedFiles: [],
   attempts: [],
+  loading: false,
+  error: null,
+});
+
+const emptyThreadDetail = (): DashboardState['threadDetail'] => ({
+  jobId: null,
+  data: null,
   loading: false,
   error: null,
 });
@@ -244,6 +252,7 @@ export class DashboardStore implements IDashboardStore {
   private started = false;
   private stopped = false;
   private inspectorRequest = 0;
+  private threadDetailRequest = 0;
   private actionRequest: string | null = null;
 
   constructor(private readonly transport: IDashboardTransport, options: DashboardStoreOptions = {}) {
@@ -273,7 +282,9 @@ export class DashboardStore implements IDashboardStore {
       actionInFlight: null,
       actionFeedback: null,
       inspector: emptyInspector(),
-      inspectorTab: 'output',
+      inspectorTab: 'transcript',
+      layoutMode: 'auto',
+      threadDetail: emptyThreadDetail(),
       configView: null,
       configDraft: null,
       configDirty: false,
@@ -345,8 +356,12 @@ export class DashboardStore implements IDashboardStore {
     } else if (event.type === 'snapshot') {
       // Initial SSE snapshot carries all jobs (since_version: undefined on server).
       this.acceptSnapshot(event.snapshot, false);
+      this.refreshSelectedThreadDetailIfActive();
     } else if (event.type === 'state_change') {
       void this.requestSnapshotRefresh(false);
+      if (event.reason === 'toolresult' && event.job_id && event.job_id !== this.state.inspector.jobId) {
+        void this.selectJob(event.job_id);
+      }
     } else {
       this.update({
         connectionState: 'daemon_stopped',
@@ -455,6 +470,7 @@ export class DashboardStore implements IDashboardStore {
       this.acceptSnapshot(snapshot, isIncremental);
       if (this.state.inspector.jobId && !isJobInTerminalSnapshot(this.state.snapshot, this.state.inspector.jobId)) {
         void this.loadInspectorLogs(false);
+        void this.loadThreadDetail();
       }
     } catch (error) {
       if (this.transport.getAuthState() === 'needs_code') {
@@ -518,6 +534,7 @@ export class DashboardStore implements IDashboardStore {
   setSettingsTab(settingsTab: SettingsSubTab): void { this.update({ settingsTab }); }
   setSettingsSearch(query: string): void { this.update({ settingsSearch: query }); }
   setInspectorTab(inspectorTab: InspectorSubTab): void { this.update({ inspectorTab }); }
+  setLayoutMode(layoutMode: DashboardLayoutMode): void { this.update({ layoutMode }); }
 
   async submitLaunchCode(code: string): Promise<boolean> {
     this.update({ authError: null, authState: 'exchanging' });
@@ -549,12 +566,57 @@ export class DashboardStore implements IDashboardStore {
 
   async selectJob(jobId: string | null): Promise<void> {
     ++this.inspectorRequest;
+    ++this.threadDetailRequest;
     if (jobId === null) {
-      this.update({ inspector: emptyInspector() });
+      this.update({ inspector: emptyInspector(), threadDetail: emptyThreadDetail() });
       return;
     }
-    this.update({ inspector: { ...emptyInspector(), jobId, loading: true } });
-    await this.loadInspectorLogs(true);
+    const hasThreadDetail = typeof this.transport.fetchThreadDetail === 'function';
+    this.update({
+      inspector: { ...emptyInspector(), jobId, loading: true },
+      threadDetail: { ...emptyThreadDetail(), jobId, loading: hasThreadDetail },
+    });
+    await Promise.all([this.loadInspectorLogs(true), this.loadThreadDetail()]);
+  }
+
+  private async loadThreadDetail(): Promise<void> {
+    const jobId = this.state.inspector.jobId;
+    if (!jobId) return;
+    const fetchThreadDetail = this.transport.fetchThreadDetail;
+    if (typeof fetchThreadDetail !== 'function') {
+      if (this.state.threadDetail.jobId === jobId) {
+        this.update({ threadDetail: { jobId, data: null, loading: false, error: null } });
+      }
+      return;
+    }
+    const requestId = ++this.threadDetailRequest;
+    this.update({
+      threadDetail: {
+        ...this.state.threadDetail,
+        jobId,
+        loading: true,
+        error: null,
+      },
+    });
+    try {
+      const data = await fetchThreadDetail.call(this.transport, { job_id: jobId });
+      if (requestId !== this.threadDetailRequest || this.state.inspector.jobId !== jobId) return;
+      this.update({ threadDetail: { jobId, data, loading: false, error: null } });
+    } catch (error) {
+      if (requestId !== this.threadDetailRequest || this.state.inspector.jobId !== jobId) return;
+      this.update({ threadDetail: { jobId, data: null, loading: false, error: errorMessage(error) } });
+    }
+  }
+
+  async refreshThreadDetail(): Promise<void> {
+    if (!this.state.inspector.jobId) return;
+    await this.loadThreadDetail();
+  }
+
+  private refreshSelectedThreadDetailIfActive(): void {
+    const jobId = this.state.inspector.jobId;
+    if (!jobId || isJobInTerminalSnapshot(this.state.snapshot, jobId)) return;
+    void this.loadThreadDetail();
   }
 
   private async loadInspectorLogs(replace: boolean): Promise<void> {
@@ -776,6 +838,35 @@ export class DashboardStore implements IDashboardStore {
     try {
       return await this.transport.openWorkspaceFile(filePath);
     } catch {
+      return false;
+    }
+  }
+
+  canAttachHostContext(): boolean {
+    if (typeof this.transport.canAttachHostContext !== 'function') return false;
+    try {
+      return this.transport.canAttachHostContext();
+    } catch {
+      return false;
+    }
+  }
+
+  async attachToHostContext(label: string, text: string): Promise<boolean> {
+    const attachHostContext = this.transport.attachHostContext;
+    if (typeof attachHostContext !== 'function' || !text.trim()) {
+      this.update({ actionFeedback: { ok: false, message: 'attach_context_unavailable' } });
+      return false;
+    }
+    try {
+      const ok = await attachHostContext.call(this.transport, { label, text });
+      this.update({
+        actionFeedback: ok
+          ? { ok: true, message: 'attach_context' }
+          : { ok: false, message: 'attach_context_failed' },
+      });
+      return ok;
+    } catch (error) {
+      this.update({ actionFeedback: { ok: false, message: errorMessage(error) } });
       return false;
     }
   }

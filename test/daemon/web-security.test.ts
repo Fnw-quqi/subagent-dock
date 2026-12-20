@@ -140,6 +140,8 @@ const BEARER_PROTECTED_ENDPOINTS: ReadonlyArray<{ method: string; path: string; 
   { method: 'POST', path: DAEMON_ROUTES.DASHBOARD, body: '{}' },
   { method: 'POST', path: DAEMON_ROUTES.APP_SNAPSHOT, body: '{}' },
   { method: 'POST', path: DAEMON_ROUTES.APP_JOB_LOGS, body: '{"job_id":"j1"}' },
+  { method: 'GET', path: DAEMON_ROUTES.APP_THREAD_DETAIL },
+  { method: 'POST', path: DAEMON_ROUTES.APP_THREAD_DETAIL, body: '{"job_id":"j1"}' },
   {
     method: 'POST',
     path: DAEMON_ROUTES.APP_JOB_ACTION,

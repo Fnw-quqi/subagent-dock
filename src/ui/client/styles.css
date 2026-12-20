@@ -136,6 +136,22 @@ body,
   container-name: sd-viewport;
 }
 
+.sd-companion-pane {
+  width: 100%;
+  max-width: 560px;
+  margin-inline: auto;
+}
+
+.sd-companion-pane pre {
+  scrollbar-width: thin;
+}
+
+@container sd-viewport (max-width: 639px) {
+  .sd-companion-pane {
+    max-width: none;
+  }
+}
+
 /* Narrow sidebar vs wide full-page responsive display helpers */
 .sd-wide-only {
   display: block;

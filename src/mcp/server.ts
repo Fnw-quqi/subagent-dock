@@ -37,6 +37,7 @@ import {
   formatAppProbeEnginesResult,
   formatAppSaveConfigResult,
   formatAppSnapshotResult,
+  formatAppThreadDetailResult,
   formatDashboardResult,
   formatDetailResult,
   formatDispatchResult,
@@ -608,6 +609,26 @@ export function createSadockMcpServer(options: CreateSadockMcpServerOptions): Mc
           const raw = await options.client.appProbeEngines(parsed);
           const validated = parseToolOutput(APP_TOOL_SCHEMAS.app_probe_engines.output, raw);
           return formatAppProbeEnginesResult(validated);
+        }),
+    );
+
+    // App-only tool 7: app_thread_detail
+    registerAppTool(
+      server,
+      'app_thread_detail',
+      {
+        title: 'App Thread Detail',
+        description: 'Inspect the ordered turns, transcript steps, retries, and answers for an app thread (app-only).',
+        inputSchema: asExtAppsSchema(unwrapZodEffects(APP_TOOL_SCHEMAS.app_thread_detail.input)),
+        outputSchema: asExtAppsSchema(unwrapZodEffects(APP_TOOL_SCHEMAS.app_thread_detail.output)),
+        _meta: appOnlyMeta,
+      },
+      (args: unknown, extra: ToolHandlerExtra) =>
+        runToolSafely(extra, async () => {
+          const parsed = parseToolInput(APP_TOOL_SCHEMAS.app_thread_detail.input, args);
+          const raw = await options.client.appThreadDetail(parsed);
+          const validated = parseToolOutput(APP_TOOL_SCHEMAS.app_thread_detail.output, raw);
+          return formatAppThreadDetailResult(validated);
         }),
     );
   } else {

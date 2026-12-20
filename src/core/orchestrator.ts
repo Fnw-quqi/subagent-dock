@@ -3,9 +3,10 @@ import { constants as fsConstants } from 'node:fs';
 import { lstat, open, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { SystemClock, matchChannelRuleEntry } from './slot-scheduler.js';
+import { extractTranscriptSteps } from './transcript-parser.js';
 import {
   AppJobActionInputSchema, AppJobLogsInputSchema, AppProbeEnginesInputSchema,
-  AppSaveConfigInputSchema, AppSnapshotInputSchema, DashboardInputSchema,
+  AppSaveConfigInputSchema, AppSnapshotInputSchema, AppThreadDetailInputSchema, DashboardInputSchema,
   DetailInputSchema, DispatchInputSchema, InternalDispatchRequestSchema,
   InternalWaitRequestSchema, ListModelsInputSchema, PublicDispatchTaskInputSchema,
   ValidateInputSchema, WaitInputSchema, parseUiSafeConfigPatch,
@@ -18,7 +19,8 @@ import {
   type AppConfigView, type AppJobActionRequest, type AppJobActionResponse,
   type AppJobLogsRequest, type AppJobLogsResponse, type AppProbeEnginesRequest,
   type AppProbeEnginesResponse, type AppSaveConfigRequest, type AppSaveConfigResponse,
-  type AppSnapshot, type AppSnapshotRequest, type AttemptLogPaths, type DaemonInfo,
+  type AppSnapshot, type AppSnapshotRequest, type AppThreadDetailRequest, type AppThreadDetailResponse,
+  type AttemptLogPaths, type DaemonInfo,
   type DashboardRequest, type DashboardResponse, type DetailRequest, type DetailResponse,
   type DispatchRequest, type DispatchResponse, type EngineAttemptContext,
   type EngineAttemptOutcome, type EngineKind, type EngineModelCatalog, type EngineProbeInfo,
@@ -32,7 +34,7 @@ import {
    type ProcessFingerprint, type ProcessLivenessProbe, type ReadonlyTier, type ResolvedDispatchTaskInput,
   type ReconciliationResult, type RequestFingerprintFn, type RetryClass,
   type RunningAttemptHandle, type SadockConfig, type SadockErrorCode, type SideEffectEvidence,
-  type TimerHandle, type TokenUsageSummary, type TransitionTrigger, type ValidateRequest,
+  type ThreadTurnView, type TimerHandle, type TokenUsageSummary, type TransitionTrigger, type ValidateRequest,
   type ValidateResponse, type ValidateTaskVerdict, type WaitRequest, type WaitResponse,
 } from '../shared/index.js';
 
@@ -89,6 +91,7 @@ const backoffMs = [5_000, 15_000, 30_000, 60_000];
 const MAX_PROMPT_FILE_BYTES = 1_048_576;
 const STREAM_IDLE_TIMEOUT_METADATA_KEY = '__sadock_stream_idle_timeout_sec';
 const byteSize = (value: unknown): number => Buffer.byteLength(JSON.stringify(value) ?? '');
+const THREAD_DETAIL_BUDGET = MAX_STRUCTURED_CONTENT_BYTES - 12 * 1024;
 type DefinedFields<T> = { [K in keyof T as undefined extends T[K] ? never : K]: Exclude<T[K], undefined> };
 function omitUndefined<T extends Record<string, unknown>>(value: T): DefinedFields<T> {
   const result: Record<string, unknown> = {};
@@ -139,6 +142,58 @@ function compact(value: string, bytes: number): string {
   }
   if (lo && /[\uD800-\uDBFF]/.test(value.charAt(lo - 1))) lo--;
   return value.slice(0, lo).trimEnd() + '…';
+}
+
+function compactThreadField(turn: ThreadTurnView, field: 'prompt' | 'final_answer', bytes: number): void {
+  const value = turn[field];
+  if (value === undefined) return;
+  const compacted = compact(value, bytes);
+  if (compacted === value) return;
+  turn[field] = compacted;
+  turn[field === 'prompt' ? 'prompt_truncated' : 'final_answer_truncated'] = true;
+}
+
+function fitThreadDetailPayload(payload: AppThreadDetailResponse): AppThreadDetailResponse {
+  if (byteSize(payload) < THREAD_DETAIL_BUDGET) return payload;
+  for (const turn of payload.turns) {
+    compactThreadField(turn, 'prompt', 16 * 1024);
+    compactThreadField(turn, 'final_answer', 16 * 1024);
+  }
+
+  // Only remove a suffix, so callers can continue at turn_offset + turns.length.
+  let bytes = byteSize(payload);
+  while (bytes >= THREAD_DETAIL_BUDGET && payload.turns.length > 1) {
+    bytes -= byteSize(payload.turns.pop()) + 1; // Removed JSON object and comma.
+    payload.has_more_turns = true;
+  }
+  if (bytes < THREAD_DETAIL_BUDGET) return payload;
+
+  const turn = payload.turns[0];
+  if (turn) {
+    for (const step of turn.steps) {
+      for (const field of ['summary', 'tool_input', 'tool_output'] as const) {
+        const value = step[field];
+        if (value === undefined || byteSize(value) <= 384) continue;
+        step[field] = compact(value, 384);
+        step.truncated = true;
+        turn.steps_truncated = true;
+      }
+    }
+    if (byteSize(payload) < THREAD_DETAIL_BUDGET) return payload;
+    // A single job may also contain very long tool titles, diagnostics or path lists.
+    if (turn.error_message !== undefined) turn.error_message = compact(turn.error_message, 4 * 1024);
+    for (const field of ['steps', 'modified_files', 'write_paths'] as const) {
+      const items = turn[field];
+      while (items.length && byteSize(payload) >= THREAD_DETAIL_BUDGET) {
+        items.length = Math.floor(items.length / 2);
+        if (field === 'steps') turn.steps_truncated = true;
+      }
+    }
+  }
+  if (byteSize(payload) >= MAX_STRUCTURED_CONTENT_BYTES) {
+    throw new SadockError('INVALID_ARGUMENT', 'Thread identifiers or metadata exceed the output limit.');
+  }
+  return payload;
 }
 
 function fitSummaries<T extends WaitResponse>(payload: T): T {
@@ -1614,8 +1669,9 @@ export class SadockOrchestrator implements IDaemonClient {
     return this.request(async () => {
       const job = req.job_id ? await this.ledger.getJob(req.job_id) : req.session_id ? await this.ledger.getJobBySessionId(req.session_id) : undefined;
       if (!job) throw new SadockError('NOT_FOUND', 'Job not found.');
-      const sections = new Set(req.sections ?? ['summary', 'final_answer', 'attempts', 'logs', 'modified_files']);
+      const sections = new Set(req.sections ?? ['summary', 'prompt', 'final_answer', 'attempts', 'logs', 'modified_files']);
       const response: DetailResponse = { job: this.summary(job), has_more: false };
+      if (sections.has('prompt')) response.prompt = job.prompt;
       if (sections.has('final_answer') && job.final_answer !== undefined) response.final_answer = job.final_answer;
       if (sections.has('attempts')) response.attempts = job.attempts;
       if (sections.has('modified_files')) response.modified_files = job.modified_files;
@@ -1625,9 +1681,17 @@ export class SadockOrchestrator implements IDaemonClient {
         if (logs.nextCursor !== undefined) response.next_cursor = logs.nextCursor;
         response.has_more = logs.hasMore;
       }
-      if (byteSize(response) > MAX_STRUCTURED_CONTENT_BYTES) {
-        if (response.final_answer !== undefined) response.final_answer = compact(response.final_answer, 32 * 1024);
-        if (byteSize(response) > MAX_STRUCTURED_CONTENT_BYTES) throw new SadockError('INVALID_ARGUMENT', 'Detail response exceeds output limit; request fewer sections.');
+      for (const limit of [32 * 1024, 16 * 1024, 4 * 1024, 512]) {
+        if (byteSize(response) < MAX_STRUCTURED_CONTENT_BYTES) return response;
+        if (response.prompt !== undefined) response.prompt = compact(response.prompt, limit);
+        if (byteSize(response) < MAX_STRUCTURED_CONTENT_BYTES) return response;
+        // The summary also carries the answer. Trim that copy before the requested answer.
+        if (response.job.final_answer !== undefined) response.job.final_answer = compact(response.job.final_answer, 512);
+        if (byteSize(response) < MAX_STRUCTURED_CONTENT_BYTES) return response;
+        if (response.final_answer !== undefined) response.final_answer = compact(response.final_answer, limit);
+      }
+      if (byteSize(response) >= MAX_STRUCTURED_CONTENT_BYTES) {
+        throw new SadockError('INVALID_ARGUMENT', 'Detail response exceeds output limit; request fewer sections.');
       }
       return response;
     });
@@ -1637,14 +1701,87 @@ export class SadockOrchestrator implements IDaemonClient {
     const req = parse(DashboardInputSchema, raw);
     return this.request(async () => {
       const jobs = await this.ledger.listJobs();
-      const selected = req.batch_id ? jobs.filter(job => job.batch_id === req.batch_id) : jobs.slice(-32);
+      let selected = req.batch_id ? jobs.filter(job => job.batch_id === req.batch_id) : jobs.slice(-32);
+      if (req.job_id !== undefined) {
+        const focus = jobs.find(job => job.job_id === req.job_id);
+        if (!focus) throw new SadockError('NOT_FOUND', `Unknown job: ${req.job_id}`);
+        selected = [focus, ...selected.filter(job => job.job_id !== req.job_id)];
+      }
       const payload: DashboardResponse = { dashboard_url: this.info().base_url, resource_uri: DASHBOARD_RESOURCE_URI,
         daemon_version: this.info().version, slots: this.scheduler.getSlotSummary(),
         summary_jobs: selected.map(job => ({ job_id: job.job_id, name: job.name, engine: job.engine === 'mock' ? 'dsh' as const : job.engine,
-          model: job.model, status: job.status, attempts_count: job.attempts.length })), ...(req.batch_id === undefined ? {} : { batch_id: req.batch_id }) };
-      while (byteSize(payload) >= MAX_DASHBOARD_PAYLOAD_BYTES && payload.summary_jobs.length) payload.summary_jobs.pop();
+          model: job.model, status: job.status, attempts_count: job.attempts.length })),
+        ...(req.batch_id === undefined ? {} : { batch_id: req.batch_id }),
+        ...(req.job_id === undefined ? {} : { focus_job_id: req.job_id }) };
+      const minimum = req.job_id === undefined ? 0 : 1;
+      while (byteSize(payload) >= MAX_DASHBOARD_PAYLOAD_BYTES && payload.summary_jobs.length > minimum) payload.summary_jobs.pop();
+      const first = payload.summary_jobs[0];
+      if (first && byteSize(payload) >= MAX_DASHBOARD_PAYLOAD_BYTES) {
+        first.name = compact(first.name, 4096);
+        first.model = compact(first.model, 4096);
+      }
       if (byteSize(payload) >= MAX_DASHBOARD_PAYLOAD_BYTES) throw new SadockError('INTERNAL_ERROR', 'Dashboard summary exceeds size limit.');
       return payload;
+    });
+  }
+
+  async appThreadDetail(raw: AppThreadDetailRequest): Promise<AppThreadDetailResponse> {
+    const req = parse(AppThreadDetailInputSchema, raw);
+    return this.request(async () => {
+      const focusJob = await this.ledger.getJob(req.job_id);
+      if (!focusJob) throw new SadockError('NOT_FOUND', `Unknown job: ${req.job_id}`);
+      const session = focusJob.session_id === undefined ? []
+        : await this.ledger.listJobsBySession(focusJob.engine, focusJob.session_id);
+      const chain = session.length ? session : [focusJob];
+      const turnOffset = req.turn_offset ?? 0;
+      const maxTurns = req.max_turns ?? 8;
+      const selected = chain.slice(turnOffset, turnOffset + maxTurns);
+      const turns: ThreadTurnView[] = [];
+      for (const [index, job] of selected.entries()) {
+        const logs = await this.ledger.readLogs(job.job_id, 0, 256 * 1024);
+        const extracted = extractTranscriptSteps(job.engine, logs.entries, job.attempts);
+        turns.push(omitUndefined({
+          turn_index: turnOffset + index + 1,
+          job_id: job.job_id,
+          batch_id: job.batch_id,
+          name: job.name,
+          engine: job.engine === 'mock' ? 'dsh' as const : job.engine,
+          provider: job.provider,
+          model: job.model,
+          channel: job.channel,
+          status: job.status,
+          session_id: job.session_id,
+          parent_job_id: job.parent_job_id,
+          cwd: job.cwd,
+          permission_mode: job.permission_mode,
+          readonly_tier: job.readonly_tier,
+          write_paths: [...job.write_paths],
+          reasoning_effort: job.reasoning_effort,
+          prompt: job.prompt,
+          steps: extracted.steps,
+          steps_truncated: extracted.truncated || logs.hasMore,
+          final_answer: job.final_answer,
+          error_code: job.error_code,
+          error_message: job.error_message,
+          attempts_count: job.attempts.length,
+          duration_ms: this.computeJobDurationMs(job),
+          created_at: job.created_at,
+          started_at: job.started_at,
+          ended_at: job.ended_at,
+          usage: job.usage,
+          modified_files: [...job.modified_files],
+        }));
+      }
+      const response: AppThreadDetailResponse = {
+        focus_job_id: focusJob.job_id,
+        engine: focusJob.engine === 'mock' ? 'dsh' : focusJob.engine,
+        ...(focusJob.session_id === undefined ? {} : { session_id: focusJob.session_id }),
+        total_turns: chain.length,
+        turn_offset: turnOffset,
+        has_more_turns: turnOffset + selected.length < chain.length,
+        turns,
+      };
+      return fitThreadDetailPayload(response);
     });
   }
 

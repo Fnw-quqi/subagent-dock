@@ -12,6 +12,8 @@ import {
   type AppSaveConfigResponse,
   type AppSnapshot,
   type AppSnapshotRequest,
+  type AppThreadDetailRequest,
+  type AppThreadDetailResponse,
   type IDashboardTransport,
   type LiveStreamEvent,
   type TransportAuthState,
@@ -90,6 +92,7 @@ function readSnapshot(value: unknown): AppSnapshot | undefined {
 const endpoints = {
   app_snapshot: ['GET', '/api/v1/app/snapshot'],
   app_job_logs: ['GET', '/api/v1/app/job-logs'],
+  app_thread_detail: ['GET', '/api/v1/app/thread-detail'],
   app_job_action: ['POST', '/api/v1/app/job-action'],
   app_get_config: ['GET', '/api/v1/app/config'],
   app_save_config: ['POST', '/api/v1/app/config'],
@@ -142,6 +145,10 @@ abstract class DashboardTransportBase {
     return this.invoke<AppJobLogsResponse>('app_job_logs', req);
   }
 
+  fetchThreadDetail(req: AppThreadDetailRequest): Promise<AppThreadDetailResponse> {
+    return this.invoke<AppThreadDetailResponse>('app_thread_detail', req);
+  }
+
   performJobAction(req: AppJobActionRequest): Promise<AppJobActionResponse> {
     return this.invoke<AppJobActionResponse>('app_job_action', req);
   }
@@ -183,16 +190,24 @@ export class AgyMcpDashboardTransport extends DashboardTransportBase implements 
     if (this.app) return;
     const app = new App({ name: 'Subagent Dock', version: '0.1.0' }, {});
     this.app = app;
-    const notify = (reason: string, data?: unknown) => {
+    const notify = (reason: string, data?: unknown, jobId?: string) => {
       if (this.app !== app) return;
       const snapshot = readSnapshot(data);
       if (snapshot) this.emit({ type: 'snapshot', snapshot });
       else if (this.getConnectionState() === 'polling') {
-        this.emit({ type: 'state_change', reason, snapshot_version: 0 });
+        this.emit({
+          type: 'state_change',
+          reason,
+          snapshot_version: 0,
+          ...(jobId ? { job_id: jobId } : {}),
+        });
       }
     };
     app.ontoolinput = (input) => notify('toolinput', input.arguments);
-    app.ontoolresult = (result) => notify('toolresult', result.structuredContent);
+    app.ontoolresult = (result) => {
+      const focusJobId = object(result.structuredContent)?.['focus_job_id'];
+      notify('toolresult', result.structuredContent, typeof focusJobId === 'string' ? focusJobId : undefined);
+    };
     app.ontoolcancelled = () => notify('toolcancelled');
     app.onhostcontextchanged = () => applyContext(app.getHostContext());
     try {
@@ -207,6 +222,28 @@ export class AgyMcpDashboardTransport extends DashboardTransportBase implements 
   }
 
   async submitLaunchCode(_code: string): Promise<void> { /* The host authenticates the app. */ }
+
+  canAttachHostContext(): boolean {
+    return Boolean(this.app?.getHostCapabilities()?.updateModelContext);
+  }
+
+  async attachHostContext({ label, text }: { readonly label: string; readonly text: string }): Promise<boolean> {
+    if (!this.app?.getHostCapabilities()?.updateModelContext || !text.trim()) return false;
+    try {
+      await this.app.updateModelContext({
+        content: [
+          {
+            type: 'text',
+            text,
+            _meta: { 'com.google.antigravity/ui': { label } },
+          },
+        ],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   async openWorkspaceFile(filePath: string): Promise<boolean> {
     if (!this.app || !filePath.trim()) return false;
@@ -289,6 +326,12 @@ export class WebLoopbackDashboardTransport extends DashboardTransportBase implem
     this.#createStream = options.eventSourceFactory !== undefined
       ? options.eventSourceFactory
       : typeof EventSource === 'undefined' ? null : (url) => new EventSource(url);
+  }
+
+  canAttachHostContext(): boolean { return false; }
+
+  async attachHostContext(_input: { readonly label: string; readonly text: string }): Promise<boolean> {
+    return false;
   }
 
   async connect(): Promise<void> {

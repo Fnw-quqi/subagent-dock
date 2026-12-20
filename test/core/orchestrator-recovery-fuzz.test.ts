@@ -465,6 +465,14 @@ class AuditingLedgerStore implements ILedgerStore {
     return undefined;
   }
 
+  async listJobsBySession(engine: JobRecord['engine'], sessionId: string): Promise<JobRecord[]> {
+    if (this.diskMirror) return this.diskMirror.listJobsBySession(engine, sessionId);
+    return [...this.jobs.values()]
+      .filter((job) => job.engine === engine && job.session_id === sessionId)
+      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
+      .map((job) => cloneJson(job));
+  }
+
   async listJobs(): Promise<JobRecord[]> {
     return [...this.jobs.values()].map((j) => cloneJson(j));
   }

@@ -119,6 +119,19 @@ function parseOriginFormUrl(
   };
 }
 
+function queryInteger(searchParams: URLSearchParams, name: string): number | undefined {
+  const values = searchParams.getAll(name);
+  if (values.length === 0) return undefined;
+  if (values.length !== 1 || !/^\d+$/.test(values[0] ?? '')) {
+    throw createSadockError('INVALID_ARGUMENT', `${name} must be a non-negative integer`);
+  }
+  const parsed = Number(values[0]);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw createSadockError('INVALID_ARGUMENT', `${name} must be a safe non-negative integer`);
+  }
+  return parsed;
+}
+
 function normalizeError(err: unknown): SadockError {
   if (isSadockError(err)) return err;
   if (err instanceof z.ZodError) {
@@ -771,7 +784,7 @@ export class SadockDaemonServer implements RunningDaemonServerHandle {
       this.inFlightAuthenticatedRpcs += 1;
       this.lastAuthenticatedActivityMs = this.clock.nowMs();
       try {
-        await this.handleAuthenticatedRoute(req, res, method, parsedUrl.pathname);
+        await this.handleAuthenticatedRoute(req, res, method, parsedUrl.pathname, parsedUrl.searchParams);
       } finally {
         this.inFlightAuthenticatedRpcs = Math.max(0, this.inFlightAuthenticatedRpcs - 1);
         this.lastAuthenticatedActivityMs = this.clock.nowMs();
@@ -857,9 +870,20 @@ export class SadockDaemonServer implements RunningDaemonServerHandle {
     res: ServerResponse,
     method: string,
     pathname: string,
+    searchParams: URLSearchParams,
   ): Promise<void> {
     if (method === 'GET' && pathname === DAEMON_ROUTES.APP_CONFIG) {
       sendJson(res, 200, await this.orchestrator.appGetConfig());
+      return;
+    }
+
+    if (method === 'GET' && pathname === DAEMON_ROUTES.APP_THREAD_DETAIL) {
+      const input = APP_TOOL_SCHEMAS.app_thread_detail.input.parse({
+        job_id: searchParams.get('job_id') ?? undefined,
+        turn_offset: queryInteger(searchParams, 'turn_offset'),
+        max_turns: queryInteger(searchParams, 'max_turns'),
+      });
+      sendJson(res, 200, await this.orchestrator.appThreadDetail(input));
       return;
     }
 
@@ -981,6 +1005,13 @@ export class SadockDaemonServer implements RunningDaemonServerHandle {
         const body = await readJsonBody(req, res, { allowEmpty: false });
         const input = APP_TOOL_SCHEMAS.app_job_logs.input.parse(body);
         sendJson(res, 200, await this.orchestrator.appJobLogs(input));
+        return;
+      }
+
+      case DAEMON_ROUTES.APP_THREAD_DETAIL: {
+        const body = await readJsonBody(req, res, { allowEmpty: false });
+        const input = APP_TOOL_SCHEMAS.app_thread_detail.input.parse(body);
+        sendJson(res, 200, await this.orchestrator.appThreadDetail(input));
         return;
       }
 

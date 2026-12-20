@@ -30,7 +30,7 @@ flowchart TD
     subgraph Hosts["多宿主客户端 (零软链接配置 + 180s 工具超时对齐)"]
         AGY["Antigravity (AGY 插件)"]
         CDX["OpenAI Codex (config.toml)"]
-        DSH["DSH Desktop (仅 desktop/cordis.patch.yml)"]
+        DSH["DSH Desktop / Web (desktop/web profile + 原生侧栏插件)"]
     end
 
     subgraph Bridges["轻量 Stdio MCP 桥接层 (绝对路径 node + dist/cli.js)"]
@@ -40,7 +40,7 @@ flowchart TD
     end
 
     subgraph Daemon["本机单守护大脑 sadock-daemon (127.0.0.1 + 内存 Bearer 鉴权)"]
-        API["6 大正交 MCP 工具 + 6 个 App-Only 私有面板工具"]
+        API["6 大正交 MCP 工具 + 7 个 App-Only 私有面板工具"]
         FSM["单 Actor CAS 容错状态机 (R/A/B 三轨 + 三态熔断器 + 双层并发池)"]
         CFG["乐观版本锁配置库 (~/.subagent-dock/config.yaml)"]
         LEDGER["幂等与运行账本 (~/.subagent-dock/ledger/)"]
@@ -93,15 +93,15 @@ flowchart TD
 ### 安装与构建
 
 ```bash
-# 全局安装（发布包安装）
-npm install -g subagent-dock
-
-# 或从源码克隆构建
+# 从源码克隆构建（当前推荐；npm 包尚未正式发布）
 git clone https://github.com/Fnw-quqi/subagent-dock.git
 cd subagent-dock
 npm ci
 npm run build
 npm link
+
+# 全局 npm 安装（即将发布，当前尚未上线）
+# npm install -g subagent-dock
 ```
 
 ### 三端一键安全接入：`sadock setup`
@@ -135,7 +135,7 @@ sadock uninstall --host=all
    - 对 `~/.codex/config.toml` 执行**保格式分区补丁 + TOML 往返解析校验**，精准写入 `[mcp_servers.subagent-dock]`（`--host=codex`）并对齐 **`tool_timeout_sec = 180`**，同时安装 `~/.codex/skills/subagent-dock/SKILL.md`。
    - 完整保留用户原有的注释、排版与其他 MCP Server 配置；若原有文件为 `0600` 等严格权限，更新后原样保持权限位并用 `lstat` 复验非软链接。
 3. **DeepSeek Harness (`--host=dsh`)**：
-   - 采用 **YAML 1.2 CST（具体语法树）无损补丁**（完整保留原文件注释、`!!js` 标签及 `"off"` 等特殊键名），**严格仅向** `~/.dsh/profiles/desktop/cordis.patch.yml` 挂载独立 MCP 条目（`--host=dsh`，`180s` 超时）并复制 `~/.dsh/skills/subagent-dock/SKILL.md`。
+   - 采用 **YAML 1.2 CST（具体语法树）无损补丁**（完整保留原文件注释、`!!js` 标签及 `"off"` 等特殊键名），向 `~/.dsh/profiles/desktop/`（以及已存在时的 `web/`）挂载独立 MCP 条目（`cordis.patch.yml`，`--host=dsh`，`180s` 超时），在存在 `package.json` 时同步安装原生右侧栏伴随插件 `dsh-plugin-subagent-dock`，并复制 `~/.dsh/skills/subagent-dock/SKILL.md`。
    - **绝不覆盖** `mcp-manager`，且**绝不触碰** `headless` 与 `acp` profile，从源头杜绝 DSH 子代理反向挂载 `sadock` 引发跨进程死循环。
 
 每次真实产生文件变更前，`sadock` 都会在 `~/.subagent-dock/backups/<setup|uninstall>-<紧凑UTC时间戳>-<随机后缀>/` 下保存原文件字节、权限模式与 `0600` 的 `manifest.json`；若写入中途发生任何 I/O 异常，立即按刚记录的快照全量回滚已触碰文件。
@@ -198,14 +198,20 @@ sadock uninstall --host=all
 
 ## 双态中英可视化看板与本机安全模型
 
-一套零外部 CDN、严格兼容 CSP、禁用 `localStorage`、支持**简体中文 / English 一键切换**的单文件前端（`< 512 KiB`），自适应驱动两种宿主运行形态：
+一套基于 **React 19 + `shadcn/ui`（`@radix-ui/*`）+ Tailwind CSS v4 + `lucide-react`** 构建的单文件前端（包体上限 `< 1.5 MiB`，零外部 CDN、严格兼容 CSP、禁用 `localStorage` 与 Cookie、支持**简体中文 / English 一键切换**与浅色/深色/跟随宿主主题），自适应驱动多种宿主运行形态：
 
 1. **Antigravity 原生 `ui://` 侧边栏（`aux_pane` + `global`）**：
-   - 通过 `@modelcontextprotocol/ext-apps` `postMessage` 调用对主模型隐藏的 `app_*` 私有工具（`visibility: ["app"]`），采用严格单飞增量轮询（活跃 `1.5s` / 空闲 `5s`，同时最多 1 个在途请求）与游标分页日志流。
-2. **三端通用本机 Web GUI（`http://127.0.0.1:<port>/`）**：
+   - 通过 `@modelcontextprotocol/ext-apps` `postMessage` 调用对主模型隐藏的 `app_*` 私有工具（`visibility: ["app"]`），采用严格单飞增量轮询（活跃 `1.5s` / 空闲 `5s`，同时最多 1 个在途请求）与游标分页日志/对话记录流。
+2. **DeepSeek Harness 原生右侧栏插件（`dsh-plugin-subagent-dock`）**：
+   - 由 `sadock setup --host=dsh` 自动安装至 `desktop`（及已存在时的 `web`）profile，在 `sandbox="allow-scripts"` 的隔离 `iframe` 中复用同一单文件看板，通过宿主 RPC 桥接 `app_*` 工具并支持窄边栏伴随视图与对话轮次检查（`app_thread_detail`）。
+3. **三端通用本机 Web GUI（`http://127.0.0.1:<port>/`）**：
    - 同源 HTTP API + **SSE 实时事件流**（断线自动无缝降级至单飞轮询）。
-   - **实时监控轻控制页**：12 槽位负载条、渠道健康指示灯、任务耗时/Token/退避倒计时、只读沙箱等级徽章、多帧 `.zstd` XXH64 证据标签、游标日志抽屉与文件变更列表；支持一键取消单任务/全部任务、手动重试失败分片与重置熔断器。
-   - **免手改 YAML 安全可视化设置页**：乐观锁（`config_version`）保护下的引擎探测面板、模型白名单勾选、渠道并发/空闲超时/熔断/备选规则及全局默认项可视化保存。
+
+内置 **四栏响应式视图**（宽屏居中留白版心，窄侧栏自动切换紧凑流式卡片与伴随视图，详见 [docs/UI_REDESIGN.md](./docs/UI_REDESIGN.md)）：
+- **概览（Overview）**：时间窗口与引擎筛选、并发槽位/任务执行/累计 Token KPI 卡片与趋势线、调度活跃热力图、模型与通道健康时间线及活跃任务焦点区。
+- **任务事件（Jobs）**：多维胶囊筛选与数据表、一键取消单个/全部与手动重试；右侧滑出详情抽屉覆盖输出诊断、实时日志、对话轮次记录、重试证据链（含 `.zstd` XXH64 标签）与变更文件列表。
+- **通道与引擎（Channels & Engines）**：DSH / Codex 只读二进制探测与沙箱等级（`Tier 1/2/3`）卡片、异步重扫，以及通道并发占用与三态熔断矩阵（支持一键重置熔断）。
+- **设置（Settings）**：乐观锁（`config_version`）保护下的免手改 YAML 可视化设置，涵盖常规与外观（含主题与流光动效）、模型白名单、通道与熔断规则（含通用 `fragile-relay/*` 预设模板）及容错与守护进程参数。
 
 ### 本机回环（Loopback）纵深安全防线
 
@@ -226,9 +232,9 @@ sadock uninstall --host=all
 
 ## 版本路线图
 
-- **`v0.1.0`（当前正式版）**：macOS + Windows 单后台守护大脑、自研轻量 `codex exec` + DSH `headless` 双发动机、6 大正交 MCP 工具、单 Actor CAS 容错状态机与 `.zstd` 多帧 XXH64 门禁、双语 AGY `ui://` 侧边栏 + 本机 Web GUI（实时监控轻控制 + 安全可视化设置）、`sadock setup` / `uninstall` 三端保格式安全接入。
+- **`v0.1.0`（当前版本）**：macOS + Windows 单后台守护大脑、自研轻量 `codex exec` + DSH `headless` 双发动机、6 大正交 MCP 工具与 7 个 App-Only 私有工具、单 Actor CAS 容错状态机与 `.zstd` 多帧 XXH64 门禁、基于 React 19 / `shadcn/ui` 的四栏双语单文件看板（AGY `ui://` 侧边栏 + DSH 原生右侧栏插件 + 本机 Web GUI）、`sadock setup` / `uninstall` 三端保格式安全接入。
 - **`v0.1.x`（近期体验与稳定性优化）**：为 `sadock config probe --verify-sandbox` 增加可选 `--codex-model <slug>` 参数（及低推理强度/轻量探针模型策略），避免默认模型遇到上游临时满载（`Selected model is at capacity`）时导致 Codex 双轮只读沙箱体检超时而无法写入 `engine-probes.json` 缓存；同步在看板设置页补充沙箱认证缓存状态展示与一键复检入口。
-- **`v0.2`（多 CLI 生态扩展）**：在四大隔离护栏（禁用上游 `SessionManager`、仅用根导出符号、坚持 `sadock` 自有 `write_paths` 互斥准入、强制校验 `thread.id === requested_session_id`）下引入 [`@enderfga/claw-orchestrator`](https://github.com/Enderfga/claw-orchestrator)（MIT），扩展可选 `codex app-server`、AGY CLI 以及 Claude Code / OpenCode / Grok 等更多编码 CLI；复用同一单文件前端推进 Codex 桌面端与 DSH Cordis 原生侧边栏壳，并支持按配置开启进阶工具组。
+- **`v0.2`（多 CLI 生态扩展）**：在四大隔离护栏（禁用上游 `SessionManager`、仅用根导出符号、坚持 `sadock` 自有 `write_paths` 互斥准入、强制校验 `thread.id === requested_session_id`）下引入 [`@enderfga/claw-orchestrator`](https://github.com/Enderfga/claw-orchestrator)（MIT），扩展可选 `codex app-server`、AGY CLI 以及 Claude Code / OpenCode / Grok 等更多编码 CLI；复用同一单文件前端推进 Codex 桌面端原生侧边栏壳，并支持按配置开启进阶工具组。
 
 完整的状态机转移表、错误码规范、架构论证与安全边界详见 [docs/PRD.md](./docs/PRD.md)。
 

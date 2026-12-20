@@ -4,6 +4,8 @@ import {
   CheckCircle2,
   KeyRound,
   Layers,
+  LayoutDashboard,
+  PanelRight,
   RefreshCw,
   WifiOff,
 } from 'lucide-react';
@@ -26,12 +28,14 @@ import { I18N_DICTIONARY, createTranslator, formatRuntimeMessage } from './i18n.
 import { cn } from './lib/utils.js';
 import type {
   ActiveDashboardTab,
+  DashboardLayoutMode,
   DashboardState,
   IDashboardStore,
   TranslateFn,
   UiLanguage,
 } from './types.js';
 import { ChannelsView } from './views/channels-view.js';
+import { CompanionPaneView } from './views/companion-pane-view.js';
 import { JobInspectorSheet } from './views/job-inspector-sheet.js';
 import { JobsView } from './views/jobs-view.js';
 import { OverviewView } from './views/overview-view.js';
@@ -64,6 +68,33 @@ export function DashboardApp({ store }: { store: IDashboardStore }): React.JSX.E
   const state = useDashboardState(store);
   const t = React.useMemo(() => createTranslator(state.language), [state.language]);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [autoLayoutMode, setAutoLayoutMode] = React.useState<Exclude<DashboardLayoutMode, 'auto'>>('full');
+  const [companionSheetOpen, setCompanionSheetOpen] = React.useState(false);
+  const rootRef = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    if (state.layoutMode !== 'auto') return;
+    const root = rootRef.current;
+    if (!root || typeof ResizeObserver === 'undefined') {
+      setAutoLayoutMode('full');
+      return;
+    }
+    const updateFromWidth = (width: number) => setAutoLayoutMode(width < 640 ? 'companion' : 'full');
+    updateFromWidth(root.getBoundingClientRect().width || root.clientWidth || 640);
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? root.getBoundingClientRect().width;
+      updateFromWidth(width);
+    });
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [state.layoutMode]);
+
+  const effectiveLayoutMode: Exclude<DashboardLayoutMode, 'auto'> =
+    state.layoutMode === 'auto' ? autoLayoutMode : state.layoutMode;
+
+  React.useEffect(() => {
+    if (effectiveLayoutMode !== 'companion') setCompanionSheetOpen(false);
+  }, [effectiveLayoutMode]);
 
   useDocumentAppearance(state.language, state.theme);
 
@@ -90,7 +121,7 @@ export function DashboardApp({ store }: { store: IDashboardStore }): React.JSX.E
 
   return (
     <TooltipProvider delayDuration={180}>
-      <div className="sd-container-root min-h-screen bg-background text-foreground">
+      <div ref={rootRef} className="sd-container-root min-h-screen bg-background text-foreground">
         {/* Powertools-style centered minimalist header */}
         <header className="sticky top-0 z-30 border-b border-border/70 bg-background/88 backdrop-blur-md">
           <div className="mx-auto flex max-w-[1040px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
@@ -131,37 +162,53 @@ export function DashboardApp({ store }: { store: IDashboardStore }): React.JSX.E
             </div>
 
             {!needsCode && (
-              <div className="flex items-center gap-2 max-w-full overflow-x-auto">
-                <Tabs
-                  value={state.activeTab}
-                  onValueChange={(next) => store.setTab(next as ActiveDashboardTab)}
-                >
-                  <TabsList aria-label={t('app.navigation')}>
-                    <TabsTrigger value="overview">{t('tab.overview')}</TabsTrigger>
-                    <TabsTrigger value="jobs">
-                      <span>{t('tab.jobs')}</span>
-                      {activeCount > 0 && (
-                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary/15 px-1 text-[10px] font-semibold text-primary">
-                          {activeCount}
-                        </span>
-                      )}
-                    </TabsTrigger>
-                    <TabsTrigger value="channels">
-                      <span>{t('tab.channels')}</span>
-                      {openBreakers > 0 && (
-                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500/15 px-1 text-[10px] font-semibold text-red-600 dark:text-red-400">
-                          {openBreakers}
-                        </span>
-                      )}
-                    </TabsTrigger>
-                    <TabsTrigger value="settings">
-                      <span>{t('tab.settings')}</span>
-                      {state.autoSaveStatus === 'saving' && (
-                        <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
-                      )}
-                    </TabsTrigger>
-                  </TabsList>
-                </Tabs>
+              <div className="flex max-w-full items-center gap-1.5 overflow-x-auto">
+                {effectiveLayoutMode !== 'companion' && (
+                  <Tabs
+                    value={state.activeTab}
+                    onValueChange={(next) => store.setTab(next as ActiveDashboardTab)}
+                  >
+                    <TabsList aria-label={t('app.navigation')}>
+                      <TabsTrigger value="overview">{t('tab.overview')}</TabsTrigger>
+                      <TabsTrigger value="jobs">
+                        <span>{t('tab.jobs')}</span>
+                        {activeCount > 0 && (
+                          <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary/15 px-1 text-[10px] font-semibold text-primary">
+                            {activeCount}
+                          </span>
+                        )}
+                      </TabsTrigger>
+                      <TabsTrigger value="channels">
+                        <span>{t('tab.channels')}</span>
+                        {openBreakers > 0 && (
+                          <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500/15 px-1 text-[10px] font-semibold text-red-600 dark:text-red-400">
+                            {openBreakers}
+                          </span>
+                        )}
+                      </TabsTrigger>
+                      <TabsTrigger value="settings">
+                        <span>{t('tab.settings')}</span>
+                        {state.autoSaveStatus === 'saving' && (
+                          <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
+                        )}
+                      </TabsTrigger>
+                    </TabsList>
+                  </Tabs>
+                )}
+
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      aria-label={t('app.layoutToggle')}
+                      onClick={() => store.setLayoutMode(effectiveLayoutMode === 'companion' ? 'full' : 'companion')}
+                    >
+                      {effectiveLayoutMode === 'companion' ? <LayoutDashboard className="h-3.5 w-3.5" /> : <PanelRight className="h-3.5 w-3.5" />}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>{t(effectiveLayoutMode === 'companion' ? 'app.layoutFull' : 'app.layoutCompanion')}</TooltipContent>
+                </Tooltip>
 
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -252,13 +299,31 @@ export function DashboardApp({ store }: { store: IDashboardStore }): React.JSX.E
                 </div>
               )}
 
-              {state.activeTab === 'overview' && <OverviewView state={state} store={store} t={t} />}
-              {state.activeTab === 'jobs' && <JobsView state={state} store={store} t={t} />}
-              {state.activeTab === 'channels' && <ChannelsView state={state} store={store} t={t} />}
-              {state.activeTab === 'settings' && <SettingsView state={state} store={store} t={t} />}
+              {effectiveLayoutMode === 'companion' ? (
+                <CompanionPaneView
+                  state={state}
+                  store={store}
+                  t={t}
+                  onOpenInspector={() => setCompanionSheetOpen(true)}
+                />
+              ) : (
+                <>
+                  {state.activeTab === 'overview' && <OverviewView state={state} store={store} t={t} />}
+                  {state.activeTab === 'jobs' && <JobsView state={state} store={store} t={t} />}
+                  {state.activeTab === 'channels' && <ChannelsView state={state} store={store} t={t} />}
+                  {state.activeTab === 'settings' && <SettingsView state={state} store={store} t={t} />}
+                </>
+              )}
 
               {/* Global slide-over Inspector Sheet works seamlessly from Overview or Jobs */}
-              <JobInspectorSheet state={state} store={store} t={t} />
+              <JobInspectorSheet
+                state={state}
+                store={store}
+                t={t}
+                inline={effectiveLayoutMode === 'companion'}
+                forceOpen={companionSheetOpen}
+                onClose={() => setCompanionSheetOpen(false)}
+              />
             </>
           )}
         </main>

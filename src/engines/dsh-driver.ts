@@ -235,8 +235,64 @@ function yamlTags() {
   return [{ tag: 'tag:yaml.org,2002:js', resolve: (source: string) => source }];
 }
 
-function effectiveIdlePlugin(yamlText: string | undefined, streamIdleTimeoutMs: number | undefined, provider: string | undefined): YAMLMap | undefined {
-  if (yamlText === undefined || streamIdleTimeoutMs === undefined || !Number.isFinite(streamIdleTimeoutMs) || streamIdleTimeoutMs <= 0) return undefined;
+function matchesTargetModel(candidateId: unknown, model: string, providerKey?: string): boolean {
+  if (typeof candidateId !== 'string' || candidateId.trim().length === 0) return false;
+  const id = candidateId.trim();
+  if (id === model) return true;
+  if (providerKey !== undefined && providerKey.length > 0) {
+    if (`${providerKey}/${id}` === model || id === `${providerKey}/${model}`) return true;
+  }
+  return false;
+}
+
+function ensureMistralSupportsStoreDisabled(
+  doc: Document,
+  modelsNode: unknown,
+  model: string,
+  providerKey?: string,
+): boolean {
+  let changed = false;
+  const patchEntry = (entry: YAMLMap): void => {
+    const compatNode = entry.get('compat', true);
+    if (compatNode === undefined || (isScalar(compatNode) && compatNode.value == null)) {
+      entry.set('compat', doc.createNode({ supportsStore: false }));
+      changed = true;
+    } else if (isMap(compatNode) && compatNode.get('supportsStore') === undefined) {
+      compatNode.set('supportsStore', false);
+      changed = true;
+    }
+  };
+
+  if (isSeq(modelsNode)) {
+    for (const item of modelsNode.items) {
+      if (!isMap(item)) continue;
+      const entryId = item.get('id') ?? item.get('model');
+      if (matchesTargetModel(entryId, model, providerKey)) patchEntry(item);
+    }
+  } else if (isMap(modelsNode)) {
+    for (const pair of modelsNode.items) {
+      if (!isScalar(pair.key) || !isMap(pair.value)) continue;
+      const keyId = typeof pair.key.value === 'string' ? pair.key.value : undefined;
+      const valId = pair.value.get('id') ?? pair.value.get('model') ?? keyId;
+      if (matchesTargetModel(keyId, model, providerKey) || matchesTargetModel(valId, model, providerKey)) {
+        patchEntry(pair.value);
+      }
+    }
+  }
+  return changed;
+}
+
+function effectiveLlmPiAiPlugin(
+  yamlText: string | undefined,
+  ctx: Pick<EngineAttemptContext, 'streamIdleTimeoutMs' | 'provider' | 'model'>,
+): YAMLMap | undefined {
+  const streamIdleTimeoutMs = ctx.streamIdleTimeoutMs;
+  const hasIdleOverride =
+    streamIdleTimeoutMs !== undefined && Number.isFinite(streamIdleTimeoutMs) && streamIdleTimeoutMs > 0;
+  const fullTarget = ctx.provider ? `${ctx.provider}/${ctx.model}` : ctx.model;
+  const needsMistralStoreGuard = /(?:^|\/)mistral\//i.test(ctx.model) || /(?:^|\/)mistral\//i.test(fullTarget);
+  if (yamlText === undefined || (!hasIdleOverride && !needsMistralStoreGuard)) return undefined;
+
   let doc: Document;
   try { doc = parseDocument(yamlText, { version: '1.2', keepSourceTokens: true, customTags: yamlTags() }); }
   catch { return undefined; }
@@ -255,17 +311,51 @@ function effectiveIdlePlugin(yamlText: string | undefined, streamIdleTimeoutMs: 
   if (!isMap(originalConfig)) return undefined;
   const sourceConfig = originalConfig.clone();
   if (!isMap(sourceConfig)) return undefined;
-  if (provider === undefined) {
-    if (sourceConfig.get('streamIdleTimeoutMs') === streamIdleTimeoutMs) return undefined;
-    sourceConfig.set('streamIdleTimeoutMs', streamIdleTimeoutMs);
-  } else {
-    const providersNode = sourceConfig.get('providers', true);
-    if (!isMap(providersNode)) return undefined;
-    const providerConfig = providersNode.get(provider, true);
-    if (!isMap(providerConfig)) return undefined;
-    if (providerConfig.get('streamIdleTimeoutMs') === streamIdleTimeoutMs) return undefined;
-    providerConfig.set('streamIdleTimeoutMs', streamIdleTimeoutMs);
+
+  let mutated = false;
+  if (hasIdleOverride) {
+    if (ctx.provider === undefined) {
+      if (sourceConfig.get('streamIdleTimeoutMs') !== streamIdleTimeoutMs) {
+        sourceConfig.set('streamIdleTimeoutMs', streamIdleTimeoutMs);
+        mutated = true;
+      }
+    } else {
+      const providersNode = sourceConfig.get('providers', true);
+      if (isMap(providersNode)) {
+        const providerConfig = providersNode.get(ctx.provider, true);
+        if (isMap(providerConfig) && providerConfig.get('streamIdleTimeoutMs') !== streamIdleTimeoutMs) {
+          providerConfig.set('streamIdleTimeoutMs', streamIdleTimeoutMs);
+          mutated = true;
+        }
+      }
+    }
   }
+
+  if (needsMistralStoreGuard) {
+    const providersNode = sourceConfig.get('providers', true);
+    if (isMap(providersNode)) {
+      if (ctx.provider !== undefined) {
+        const providerConfig = providersNode.get(ctx.provider, true);
+        if (isMap(providerConfig)) {
+          if (ensureMistralSupportsStoreDisabled(doc, providerConfig.get('models', true), ctx.model, ctx.provider)) {
+            mutated = true;
+          }
+        }
+      } else {
+        for (const pair of providersNode.items) {
+          if (!isScalar(pair.key) || typeof pair.key.value !== 'string' || !isMap(pair.value)) continue;
+          if (ensureMistralSupportsStoreDisabled(doc, pair.value.get('models', true), ctx.model, pair.key.value)) {
+            mutated = true;
+          }
+        }
+      }
+    }
+    if (ensureMistralSupportsStoreDisabled(doc, sourceConfig.get('models', true), ctx.model, ctx.provider)) {
+      mutated = true;
+    }
+  }
+
+  if (!mutated) return undefined;
 
   const pluginCopy = targetPlugin.clone();
   if (!isMap(pluginCopy)) return undefined;
@@ -285,8 +375,8 @@ async function writeAttemptPatchFile(yamlText: string | undefined, ctx: EngineAt
     config[{ '--provider': 'provider', '--model': 'model', '--reasoning-effort': 'reasoningEffort' }[flag]] = value;
   }
   if (Object.keys(config).length > 0) sequence.add(doc.createNode({ id: 'agent-default-model', config }));
-  const idlePlugin = effectiveIdlePlugin(yamlText, ctx.streamIdleTimeoutMs, ctx.provider);
-  if (idlePlugin !== undefined) sequence.add(idlePlugin);
+  const llmPlugin = effectiveLlmPiAiPlugin(yamlText, ctx);
+  if (llmPlugin !== undefined) sequence.add(llmPlugin);
   for (const id of ['tool-subagent', 'tool-subagent-fork', 'tool-subagent-control', 'tool-workflow', 'user-questions']) {
     sequence.add(doc.createNode({ id, disabled: true }));
   }

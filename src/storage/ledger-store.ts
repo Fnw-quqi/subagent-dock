@@ -13,6 +13,7 @@ import {
   type BatchRecord,
   type ILedgerStore,
   type IdempotencyLookupResult,
+  type InternalEngineKind,
   type JobCasPatch,
   type JobCasTransition,
   type JobLogEntry,
@@ -378,6 +379,16 @@ export class JsonlLedgerStore implements ILedgerStore {
       if (jobId === undefined) return undefined;
       const job = this.jobs.get(jobId);
       return job === undefined ? undefined : cloneJson(job);
+    });
+  }
+
+  public async listJobsBySession(engine: InternalEngineKind, sessionId: string): Promise<JobRecord[]> {
+    return this.exclusive(async () => {
+      this.assertReady();
+      return [...this.jobs.values()]
+        .filter((job) => job.engine === engine && job.session_id === sessionId)
+        .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
+        .map((job) => cloneJson(job));
     });
   }
 
@@ -788,18 +799,33 @@ export class JsonlLedgerStore implements ILedgerStore {
         this.idempotencyIndex.delete(previous.idempotency_key);
       }
     }
-    if (
-      previous !== undefined &&
-      previous.session_id !== undefined &&
-      previous.session_id !== job.session_id
-    ) {
-      if (this.sessionIndex.get(previous.session_id) === job.job_id) {
-        this.sessionIndex.delete(previous.session_id);
-      }
-    }
     this.jobs.set(job.job_id, job);
     this.idempotencyIndex.set(job.idempotency_key, job.job_id);
-    if (job.session_id !== undefined) this.sessionIndex.set(job.session_id, job.job_id);
+    if (previous?.session_id !== undefined && previous.session_id !== job.session_id &&
+        this.sessionIndex.get(previous.session_id) === job.job_id) {
+      this.reindexSession(previous.session_id);
+    }
+    if (job.session_id === undefined) return;
+    // A late status update on an older turn must not move the session head backwards.
+    if (previous?.session_id === job.session_id && previous.created_at === job.created_at) return;
+    const headId = this.sessionIndex.get(job.session_id);
+    const head = headId === undefined ? undefined : this.jobs.get(headId);
+    if (previous && head) {
+      this.reindexSession(job.session_id);
+    } else if (!head || Date.parse(job.created_at) >= Date.parse(head.created_at)) {
+      this.sessionIndex.set(job.session_id, job.job_id);
+    }
+  }
+
+  private reindexSession(sessionId: string): void {
+    let latest: JobRecord | undefined;
+    for (const job of this.jobs.values()) {
+      if (job.session_id !== sessionId) continue;
+      // Map iteration preserves insertion order, so the last equal timestamp wins.
+      if (!latest || Date.parse(job.created_at) >= Date.parse(latest.created_at)) latest = job;
+    }
+    if (latest) this.sessionIndex.set(sessionId, latest.job_id);
+    else this.sessionIndex.delete(sessionId);
   }
 
   private forgetJob(jobId: string): void {
@@ -810,7 +836,7 @@ export class JsonlLedgerStore implements ILedgerStore {
       this.idempotencyIndex.delete(job.idempotency_key);
     }
     if (job.session_id !== undefined && this.sessionIndex.get(job.session_id) === jobId) {
-      this.sessionIndex.delete(job.session_id);
+      this.reindexSession(job.session_id);
     }
     this.logCache.delete(jobId);
   }

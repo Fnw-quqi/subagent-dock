@@ -15,6 +15,7 @@ import type { CliDaemonBindings, RunningDaemonServerHandle } from '../../src/dae
 import { startSadockDaemon } from '../../src/daemon/server.js';
 import { createSadockMcpServer } from '../../src/mcp/index.js';
 import { formatListModelsResult } from '../../src/mcp/formatters.js';
+import { AppThreadDetailOutputSchema } from '../../src/shared/schemas/app-tools.js';
 import { resolveHomePaths, YamlConfigStore } from '../../src/storage/index.js';
 import {
   DAEMON_ROUTES,
@@ -28,7 +29,7 @@ const CORE_TOOLS = [
   'sadock_wait', 'sadock_detail', 'sadock_dashboard',
 ];
 const APP_TOOLS = [
-  'app_snapshot', 'app_job_logs', 'app_job_action',
+  'app_snapshot', 'app_thread_detail', 'app_job_logs', 'app_job_action',
   'app_get_config', 'app_save_config', 'app_probe_engines',
 ];
 const RESOURCE = 'ui://subagent-dock/dashboard.html';
@@ -36,7 +37,23 @@ const MIME = 'text/html;profile=mcp-app';
 const HTML = '<!doctype html><html><body>Test dashboard</body></html>';
 const MODELS = { dsh: 'fake-dsh', codex: 'fake-codex' };
 
+interface DriverScript {
+  readonly finalAnswer?: string;
+  readonly sessionId?: string;
+  readonly logLines?: readonly string[];
+}
+
+/** Without a script the driver answers "finished" after durationMs, logs nothing and reports no session. */
 function fakeDriver(engine: keyof typeof MODELS, durationMs: number, stopped: string[]): IEngineDriver {
+  return fakeScriptedDriver(engine, durationMs, stopped, {});
+}
+
+function fakeScriptedDriver(
+  engine: keyof typeof MODELS,
+  durationMs: number,
+  stopped: string[],
+  script: DriverScript,
+): IEngineDriver {
   const model = MODELS[engine];
   return {
     engine,
@@ -54,12 +71,16 @@ function fakeDriver(engine: keyof typeof MODELS, durationMs: number, stopped: st
       const result = new Promise<EngineAttemptOutcome>((resolve) => {
         finish = (ok) => resolve({
           ok,
-          ...(ok ? { final_answer: 'finished' } : { error_code: 'CANCELLED' }),
+          ...(ok ? { final_answer: script.finalAnswer ?? 'finished' } : { error_code: 'CANCELLED' }),
+          ...(ok && script.sessionId !== undefined ? { session_id: script.sessionId } : {}),
           modified_files: [],
           progress_made: ok,
           side_effect_evidence: { kind: 'none', tool_call_count: 0, stream_complete: ok },
         });
       });
+      for (const line of script.logLines ?? []) {
+        ctx.onLog?.({ ts: new Date().toISOString(), stream: 'stdout', text: line });
+      }
       const timer = setTimeout(() => finish(true), durationMs);
       return {
         fingerprint: { pid: 2_000_000_000, process_start_time: Date.now() },
@@ -75,7 +96,12 @@ function fakeDriver(engine: keyof typeof MODELS, durationMs: number, stopped: st
   };
 }
 
-async function startFixture(t: TestContext, durationMs = 0, allowlistEngines: readonly (keyof typeof MODELS)[] = ['dsh', 'codex']) {
+async function startFixture(
+  t: TestContext,
+  durationMs = 0,
+  allowlistEngines: readonly (keyof typeof MODELS)[] = ['dsh', 'codex'],
+  script: DriverScript = {},
+) {
   const homeDir = mkdtempSync(join(tmpdir(), 'sadock-mcp-'));
   const stopped: string[] = [];
   const homePaths = resolveHomePaths(homeDir);
@@ -96,8 +122,8 @@ async function startFixture(t: TestContext, durationMs = 0, allowlistEngines: re
     homeDir,
     preferredPort: 0,
     drivers: {
-      dsh: fakeDriver('dsh', durationMs, stopped),
-      codex: fakeDriver('codex', durationMs, stopped),
+      dsh: fakeScriptedDriver('dsh', durationMs, stopped, script),
+      codex: fakeScriptedDriver('codex', durationMs, stopped, script),
     },
   });
   const rpc = new HttpDaemonClient({
@@ -112,8 +138,9 @@ async function bridge(
   env: NodeJS.ProcessEnv = {},
   durationMs = 0,
   allowlistEngines: readonly (keyof typeof MODELS)[] = ['dsh', 'codex'],
+  script: DriverScript = {},
 ) {
-  const fixture = await startFixture(t, durationMs, allowlistEngines);
+  const fixture = await startFixture(t, durationMs, allowlistEngines, script);
   const server = createSadockMcpServer({
     host, env, client: fixture.rpc, progressIntervalMs: 20, loadDashboardHtml: async () => HTML,
   });
@@ -136,6 +163,11 @@ function dispatchArgs(cwd: string, engine: keyof typeof MODELS = 'dsh', wait = 0
     }],
     wait_timeout_sec: wait,
   } satisfies Parameters<IDaemonClient['dispatch']>[0];
+}
+
+/** The shared dispatch arguments with the single task renamed, re-prompted and re-keyed. */
+function singleTaskArgs(cwd: string, task: { name: string; prompt: string; idempotency_key: string }, wait = 5) {
+  return { ...dispatchArgs(cwd, 'dsh', wait), tasks: [{ ...dispatchArgs(cwd).tasks[0], ...task }] };
 }
 
 async function call(client: Client, name: string, args: Record<string, unknown>) {
@@ -338,6 +370,71 @@ describe('MCP bridge over linked transports and a loopback daemon', () => {
     assert.partialDeepStrictEqual(result, {
       all_terminal: true, all_succeeded: false, jobs: [{ job_id: jobId, status: 'cancelled' }],
     });
+  });
+
+  it('app_thread_detail and sadock_detail expose the full prompt, the untruncated answer and the log lines', async (t) => {
+    const logMarker = 'sadock-log-marker-7f31';
+    const finalAnswer = `<<answer-start>>${'the transcript is complete. '.repeat(24)}<<answer-end>>`;
+    assert.ok(finalAnswer.length > 400);
+    const script: DriverScript = {
+      finalAnswer,
+      sessionId: 'session-mcp-thread',
+      logLines: [
+        JSON.stringify({ type: 'thinking', text: 'Thinking about the request.' }),
+        JSON.stringify({ type: 'tool_call', callId: 'call-1', tool: 'bash', input: { command: 'echo hello' } }),
+        JSON.stringify({ type: 'tool_result', callId: 'call-1', result: logMarker }),
+      ],
+    };
+    const { client, homeDir } = await bridge(t, 'agy', {}, 0, ['dsh', 'codex'], script);
+    const prompt = 'Summarize the transcript of this thread in one line.';
+    const dispatched = success(await call(client, 'sadock_dispatch', singleTaskArgs(homeDir, {
+      name: 'thread-turn-1', prompt, idempotency_key: 'thread-detail-key',
+    })));
+    const jobs = dispatched.jobs;
+    assert.ok(Array.isArray(jobs) && jobs.length === 1);
+    const job = jobs[0] as { job_id: unknown; status: unknown };
+    assert.equal(job.status, 'succeeded');
+    assert.equal(typeof job.job_id, 'string');
+    const jobId = job.job_id;
+
+    // sadock_detail: the structured content and the text both carry the complete prompt and answer.
+    const detailResult = await call(client, 'sadock_detail', { job_id: jobId });
+    const detail = success(detailResult);
+    assert.equal(detail.prompt, prompt);
+    assert.equal(detail.final_answer, finalAnswer);
+    const detailLogs = detail.logs;
+    assert.ok(Array.isArray(detailLogs) && detailLogs.some((entry) => JSON.stringify(entry).includes(logMarker)));
+    const detailText = text(detailResult);
+    assert.ok(detailText.includes(`Prompt:\n${prompt}`), detailText);
+    assert.ok(detailText.includes(`Final answer:\n${finalAnswer}`), detailText);
+    assert.ok(detailText.includes(logMarker), detailText);
+
+    // app_thread_detail: schema-valid thread view whose first turn keeps the same prompt, answer and steps.
+    const threadResult = await call(client, 'app_thread_detail', { job_id: jobId });
+    const thread = AppThreadDetailOutputSchema.parse(success(threadResult));
+    assert.deepEqual(
+      [thread.focus_job_id, thread.engine, thread.session_id, thread.total_turns, thread.has_more_turns],
+      [jobId, 'dsh', 'session-mcp-thread', 1, false],
+    );
+    const turn = thread.turns[0];
+    assert.ok(turn);
+    assert.equal(turn.job_id, jobId);
+    assert.equal(turn.prompt, prompt);
+    assert.equal(turn.final_answer, finalAnswer);
+    assert.deepEqual(turn.steps.map((step) => [step.kind, step.title, step.status ?? null]), [
+      ['thinking', 'Thinking', null],
+      ['tool_call', 'bash', 'completed'],
+    ]);
+    assert.equal(turn.steps[1]?.tool_output, logMarker);
+    const threadText = text(threadResult);
+    assert.ok(threadText.includes(`Prompt: ${prompt}`), threadText);
+    // The thread overview shortens long answers to one line; the complete text stays available from sadock_detail.
+    assert.ok(threadText.includes(finalAnswer.slice(0, 200)) && !threadText.includes(finalAnswer), threadText);
+
+    // An unknown job is reported through the stable error envelope.
+    const missing = await call(client, 'app_thread_detail', { job_id: 'no-such-job' });
+    assert.equal(missing.isError, true);
+    assert.equal(JSON.parse(text(missing)).code, 'NOT_FOUND');
   });
 
   it('dispatch and dashboard return only the bare URL and never the daemon token', async (t) => {

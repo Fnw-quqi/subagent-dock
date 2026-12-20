@@ -9,6 +9,7 @@ import {
   type AppProbeEnginesResponse,
   type AppSaveConfigResponse,
   type AppSnapshot,
+  type AppThreadDetailResponse,
   type DashboardResponse,
   type DetailResponse,
   type DispatchResponse,
@@ -162,6 +163,11 @@ function truncateInline(value: string, maxChars: number = MAX_TEXT_SNIPPET_CHARS
   return `${singleLine.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
+function boundedBlock(value: string, maxChars: number, suffix = '\n… [truncated]'): string {
+  if (value.length <= maxChars) return value;
+  return `${value.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`;
+}
+
 function formatEngineProbeLine(engine: EngineProbeInfo): string {
   const status = engine.available ? 'available' : 'unavailable';
   const version = engine.version ? ` ${/^\d/.test(engine.version) ? `v${engine.version}` : engine.version}` : '';
@@ -286,9 +292,8 @@ export function formatDetailResult(data: DetailResponse): FormattedToolResult<De
       `Error: ${data.job.error_code}${data.job.error_message ? ` - ${truncateInline(data.job.error_message, 200)}` : ''}`,
     );
   }
-  if (data.final_answer !== undefined) {
-    lines.push(`Final answer: ${truncateInline(data.final_answer, 320)}`);
-  }
+  if (data.prompt !== undefined) lines.push(`Prompt:\n${data.prompt}`);
+  if (data.final_answer !== undefined) lines.push(`Final answer:\n${boundedBlock(data.final_answer, 48_000)}`);
   if (data.attempts !== undefined) {
     lines.push(`Attempts returned: ${data.attempts.length}`);
   }
@@ -301,9 +306,32 @@ export function formatDetailResult(data: DetailResponse): FormattedToolResult<De
   if (data.logs !== undefined) {
     const cursorPart = data.next_cursor !== undefined ? ` next_cursor=${data.next_cursor}` : '';
     lines.push(`Logs: ${data.logs.length} entries (has_more=${data.has_more}${cursorPart})`);
+    const logText = data.logs.map((entry) => `[#${entry.seq} ${entry.stream}] ${entry.text}`).join('\n');
+    if (logText) lines.push(boundedBlock(logText, 32_000));
   }
 
   return buildFormattedToolResult('sadock_detail', lines.join('\n'), data);
+}
+
+export function formatAppThreadDetailResult(
+  data: AppThreadDetailResponse,
+): FormattedToolResult<AppThreadDetailResponse> {
+  const lines = [
+    `Thread ${data.focus_job_id} (${data.engine}) | turns=${data.total_turns} offset=${data.turn_offset} has_more=${data.has_more_turns}`,
+  ];
+  for (const turn of data.turns) {
+    lines.push(`Turn #${turn.turn_index} ${turn.job_id} (${turn.name}) [${turn.status}] ${turn.model} attempts=${turn.attempts_count}`);
+    lines.push(`Prompt: ${truncateInline(turn.prompt, 320)}`);
+    for (const step of turn.steps) {
+      const status = step.status ? ` [${step.status}]` : '';
+      const detail = step.summary ?? step.tool_output ?? step.tool_input;
+      lines.push(`- ${step.title}${status}${detail ? `: ${truncateInline(detail, 240)}` : ''}`);
+    }
+    if (turn.final_answer !== undefined) lines.push(`Final answer: ${truncateInline(turn.final_answer, 320)}`);
+    if (turn.steps_truncated) lines.push('… transcript steps truncated');
+  }
+  if (data.turns.length === 0) lines.push('No turns returned for this offset.');
+  return buildFormattedToolResult('app_thread_detail', lines.join('\n'), data);
 }
 
 export function formatDashboardResult(

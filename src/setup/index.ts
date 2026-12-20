@@ -45,6 +45,7 @@ export * from './skill-sync.js';
 export * from './agy-installer.js';
 export * from './codex-installer.js';
 export * from './dsh-installer.js';
+export * from '../dsh-plugin/index.js';
 
 export const ENV_AGY_CONFIG_DIR = 'AGY_CONFIG_DIR';
 export const ENV_CODEX_HOME = 'CODEX_HOME';
@@ -684,11 +685,17 @@ function buildSummaryLines(params: {
           : '[Codex] 已写入 [mcp_servers.subagent-dock]（tool_timeout_sec = 180）与 SKILL.md，重开 Codex 会话即可生效 / Configured [mcp_servers.subagent-dock] (180s timeout) & SKILL.md; restart Codex session to activate.',
       );
     }
-    if (hosts.includes('dsh')) {
+    if (hosts.includes('dsh') && sync) {
+      lines.push('[DSH] 同步带版本戳的真实 SKILL.md 文件（零软链接） / Sync version-stamped SKILL.md (zero symlinks).');
+    } else if (hosts.includes('dsh')) {
+      const profilesFor = (file: string) => ['desktop', 'web'].filter((profile) =>
+        actions.some((action) => action.host === 'dsh' && action.path === join(paths.dshHomeDir, 'profiles', profile, file)),
+      ).join(', ');
+      const uiProfiles = profilesFor('package.json');
       lines.push(
-        sync
-          ? '[DSH] 已同步带版本戳的真实 SKILL.md 文件（零软链接） / Synced version-stamped real SKILL.md file (zero symlinks).'
-          : '[DSH] 已仅挂载至 profiles/desktop/cordis.patch.yml（180s 超时，绝不触碰 headless/acp 防递归），重启 DSH Desktop 即可生效 / Mounted exclusively in profiles/desktop/cordis.patch.yml (180s timeout, headless/acp untouched); restart DSH Desktop to activate.',
+        `[DSH] MCP 挂载 / MCP connector (${profilesFor('cordis.patch.yml')}, 180s, Plugins → Connectors)`,
+        ...(uiProfiles ? [`[DSH] 原生右侧栏 UI 插件 / Native right-sidebar UI plugin (${uiProfiles}, Plugins → Installed)`] : []),
+        '[DSH] 不改动 headless/acp，安装后请重启 DSH / headless/acp untouched. Restart DSH after setup.',
       );
     }
   }

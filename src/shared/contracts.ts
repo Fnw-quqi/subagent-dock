@@ -13,6 +13,8 @@ import type {
   AppSaveConfigResponse,
   AppSnapshot,
   AppSnapshotRequest,
+  AppThreadDetailRequest,
+  AppThreadDetailResponse,
   AttemptLogPaths,
   BatchRecord,
   BreakerState,
@@ -66,6 +68,7 @@ export const DAEMON_ROUTES = {
   DASHBOARD: '/api/v1/dashboard',
   APP_SNAPSHOT: '/api/v1/app/snapshot',
   APP_JOB_LOGS: '/api/v1/app/job-logs',
+  APP_THREAD_DETAIL: '/api/v1/app/thread-detail',
   APP_JOB_ACTION: '/api/v1/app/job-action',
   APP_CONFIG: '/api/v1/app/config',
   APP_PROBE_ENGINES: '/api/v1/app/probe-engines',
@@ -165,6 +168,7 @@ export interface ILedgerStore {
   getJob(jobId: string): Promise<JobRecord | undefined>;
   getJobByIdempotencyKey(idempotencyKey: string): Promise<JobRecord | undefined>;
   getJobBySessionId(sessionId: string): Promise<JobRecord | undefined>;
+  listJobsBySession(engine: InternalEngineKind, sessionId: string): Promise<JobRecord[]>;
   listJobs(): Promise<JobRecord[]>;
   saveBatch(batch: BatchRecord): Promise<void>;
   getBatch(batchId: string): Promise<BatchRecord | undefined>;
@@ -191,6 +195,7 @@ export interface IDaemonClient {
   dashboard(req?: DashboardRequest): Promise<DashboardResponse>;
   appSnapshot(req?: AppSnapshotRequest): Promise<AppSnapshot>;
   appJobLogs(req: AppJobLogsRequest): Promise<AppJobLogsResponse>;
+  appThreadDetail(req: AppThreadDetailRequest): Promise<AppThreadDetailResponse>;
   appJobAction(req: AppJobActionRequest): Promise<AppJobActionResponse>;
   appGetConfig(): Promise<AppConfigView>;
   appSaveConfig(req: AppSaveConfigRequest): Promise<AppSaveConfigResponse>;

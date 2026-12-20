@@ -174,7 +174,7 @@ export const WaitOutputSchema = z.object({
 export const DetailInputSchema = z.object({
   job_id: NonEmptyStringSchema.optional(),
   session_id: NonEmptyStringSchema.optional(),
-  sections: z.array(z.enum(['summary', 'final_answer', 'attempts', 'logs', 'modified_files'])).optional(),
+  sections: z.array(z.enum(['summary', 'prompt', 'final_answer', 'attempts', 'logs', 'modified_files'])).optional(),
   cursor: NonNegativeIntSchema.optional(),
   limit: PositiveIntSchema.optional(),
 }).strict().refine((input) => input.job_id !== undefined || input.session_id !== undefined, {
@@ -184,6 +184,7 @@ export const DetailInputSchema = z.object({
 
 export const DetailOutputSchema = z.object({
   job: JobSummaryViewSchema,
+  prompt: z.string().optional(),
   final_answer: z.string().optional(),
   attempts: z.array(JobAttemptRecordSchema).optional(),
   logs: z.array(JobLogEntrySchema).optional(),
@@ -192,13 +193,17 @@ export const DetailOutputSchema = z.object({
   has_more: z.boolean(),
 }).strict();
 
-export const DashboardInputSchema = z.object({ batch_id: NonEmptyStringSchema.optional() }).strict();
+export const DashboardInputSchema = z.object({
+  batch_id: NonEmptyStringSchema.optional(),
+  job_id: NonEmptyStringSchema.optional(),
+}).strict();
 export const DashboardOutputSchema = z.object({
   dashboard_url: DashboardUrlSchema,
   resource_uri: z.literal(DASHBOARD_RESOURCE_URI),
   daemon_version: NonEmptyStringSchema,
   slots: SlotSummarySchema,
   batch_id: NonEmptyStringSchema.optional(),
+  focus_job_id: NonEmptyStringSchema.optional(),
   summary_jobs: z.array(z.object({
     job_id: NonEmptyStringSchema,
     name: NonEmptyStringSchema,

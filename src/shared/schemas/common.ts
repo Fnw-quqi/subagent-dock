@@ -257,6 +257,57 @@ export const ChannelHealthViewSchema = z.object({
   recent_hard_errors: NonNegativeIntSchema,
 }).strict();
 
+export const TranscriptStepKindSchema = z.enum(['thinking', 'tool_call', 'attempt_switch']);
+export const TranscriptStepStatusSchema = z.enum(['running', 'completed', 'failed', 'info']);
+
+export const TranscriptStepSchema = z.object({
+  id: NonEmptyStringSchema,
+  kind: TranscriptStepKindSchema,
+  attempt: PositiveIntSchema.optional(),
+  ts: TimestampSchema.optional(),
+  title: NonEmptyStringSchema,
+  summary: z.string().optional(),
+  tool_name: NonEmptyStringSchema.optional(),
+  tool_input: z.string().optional(),
+  tool_output: z.string().optional(),
+  status: TranscriptStepStatusSchema.optional(),
+  truncated: z.boolean().optional(),
+}).strict();
+
+export const ThreadTurnViewSchema = z.object({
+  turn_index: PositiveIntSchema,
+  job_id: NonEmptyStringSchema,
+  batch_id: NonEmptyStringSchema,
+  name: NonEmptyStringSchema,
+  engine: EngineKindSchema,
+  provider: NonEmptyStringSchema.optional(),
+  model: NonEmptyStringSchema,
+  channel: NonEmptyStringSchema,
+  status: JobStatusSchema,
+  session_id: NonEmptyStringSchema.optional(),
+  parent_job_id: NonEmptyStringSchema.optional(),
+  cwd: AbsolutePathSchema,
+  permission_mode: PermissionModeSchema,
+  readonly_tier: ReadonlyTierSchema,
+  write_paths: z.array(AbsolutePathSchema),
+  reasoning_effort: NonEmptyStringSchema.optional(),
+  prompt: z.string(),
+  prompt_truncated: z.boolean().optional(),
+  steps: z.array(TranscriptStepSchema),
+  steps_truncated: z.boolean().optional(),
+  final_answer: z.string().optional(),
+  final_answer_truncated: z.boolean().optional(),
+  error_code: SadockErrorCodeSchema.optional(),
+  error_message: z.string().optional(),
+  attempts_count: NonNegativeIntSchema,
+  duration_ms: NonNegativeIntSchema.optional(),
+  created_at: TimestampSchema,
+  started_at: TimestampSchema.optional(),
+  ended_at: TimestampSchema.optional(),
+  usage: TokenUsageSummarySchema.optional(),
+  modified_files: z.array(z.string()),
+}).strict();
+
 export const HomePathsSchema = z.object({
   homeDir: AbsolutePathSchema,
   configPath: AbsolutePathSchema,

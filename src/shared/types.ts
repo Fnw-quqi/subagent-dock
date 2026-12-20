@@ -12,6 +12,8 @@ import {
   AppSaveConfigOutputSchema,
   AppSnapshotInputSchema,
   AppSnapshotOutputSchema,
+  AppThreadDetailInputSchema,
+  AppThreadDetailOutputSchema,
   AuthExchangeRequestSchema,
   AuthExchangeResponseSchema,
   BridgeTrustContextSchema,
@@ -53,7 +55,11 @@ import {
   SadockConfigSchema,
   SideEffectEvidenceSchema,
   SlotSummarySchema,
+  ThreadTurnViewSchema,
   TokenUsageSummarySchema,
+  TranscriptStepKindSchema,
+  TranscriptStepSchema,
+  TranscriptStepStatusSchema,
   UiBeamPaletteSchema,
   UiLanguageSchema,
   UiPreferencesPatchSchema,
@@ -133,6 +139,12 @@ export type AppSnapshotRequest = Infer<typeof AppSnapshotInputSchema>;
 export type AppSnapshot = Infer<typeof AppSnapshotOutputSchema>;
 export type AppJobLogsRequest = Infer<typeof AppJobLogsInputSchema>;
 export type AppJobLogsResponse = Infer<typeof AppJobLogsOutputSchema>;
+export type AppThreadDetailRequest = Infer<typeof AppThreadDetailInputSchema>;
+export type AppThreadDetailResponse = Infer<typeof AppThreadDetailOutputSchema>;
+export type TranscriptStepKind = Infer<typeof TranscriptStepKindSchema>;
+export type TranscriptStepStatus = Infer<typeof TranscriptStepStatusSchema>;
+export type TranscriptStep = Infer<typeof TranscriptStepSchema>;
+export type ThreadTurnView = Infer<typeof ThreadTurnViewSchema>;
 export type AppJobActionRequest = Infer<typeof AppJobActionInputSchema>;
 export type AppJobActionResponse = Infer<typeof AppJobActionOutputSchema>;
 export type AppJobActionType = AppJobActionRequest['action'];

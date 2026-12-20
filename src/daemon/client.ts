@@ -14,6 +14,8 @@ import {
   type AppSaveConfigResponse,
   type AppSnapshot,
   type AppSnapshotRequest,
+  type AppThreadDetailRequest,
+  type AppThreadDetailResponse,
   type BridgeLeaseRequest,
   type BridgeLeaseResponse,
   type DashboardRequest,
@@ -161,6 +163,10 @@ export class HttpDaemonClient implements IDaemonRpcClient {
     return this.request(DAEMON_ROUTES.APP_JOB_LOGS, { method: 'POST', body: req });
   }
 
+  public appThreadDetail(req: AppThreadDetailRequest): Promise<AppThreadDetailResponse> {
+    return this.request(DAEMON_ROUTES.APP_THREAD_DETAIL, { method: 'POST', body: req });
+  }
+
   public appJobAction(req: AppJobActionRequest): Promise<AppJobActionResponse> {
     return this.request(DAEMON_ROUTES.APP_JOB_ACTION, { method: 'POST', body: req });
   }
@@ -299,6 +305,9 @@ export class ResilientDaemonClient implements IDaemonRpcClient {
   }
   public appJobLogs(req: AppJobLogsRequest): Promise<AppJobLogsResponse> {
     return this.call((client) => client.appJobLogs(req));
+  }
+  public appThreadDetail(req: AppThreadDetailRequest): Promise<AppThreadDetailResponse> {
+    return this.call((client) => client.appThreadDetail(req));
   }
   public appJobAction(req: AppJobActionRequest): Promise<AppJobActionResponse> {
     return this.call((client) => client.appJobAction(req));

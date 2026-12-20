@@ -1,9 +1,11 @@
+import type { Stats } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Document, isMap, isNode, isSeq, parseDocument, type YAMLMap, type YAMLSeq } from 'yaml';
+import { DSH_UI_PLUGIN_PACKAGE_NAME, buildDshPluginBundleFiles } from '../dsh-plugin/index.js';
 import { createSadockError } from '../shared/errors.js';
 import { MCP_HOST_TOOL_TIMEOUT_MS, type FilePlanAction, type HostPathsConfig, type HostSetupInstaller } from './contracts.js';
-import { planSkillCopy, planSkillRemoval } from './skill-sync.js';
+import { planManagedFile, planSkillCopy, planSkillRemoval } from './skill-sync.js';
 
 const HOST = 'dsh';
 const SERVER_ID = 'mcp-server-subagent-dock';
@@ -12,7 +14,7 @@ const PLUGIN_NAME = '@deepseek-ai/dsh-mcp-manager/server';
 type Edit = [start: number, end: number, replacement: string];
 
 function invalidPatch() {
-  return createSadockError('INVALID_REQUEST', 'Expected a valid YAML sequence in profiles/desktop/cordis.patch.yml');
+  return createSadockError('INVALID_REQUEST', 'Expected a valid YAML sequence in the DSH profile cordis.patch.yml');
 }
 
 function parsePatches(raw: string): YAMLSeq {
@@ -102,7 +104,7 @@ function updatePlugin(raw: string, plugin: YAMLMap, fields: Record<string, unkno
   }
 }
 
-export function patchDshDesktopCordisYaml(existingYaml: string, nodeExecPath: string, cliEntryPath: string): string {
+function patchDshProfileCordisYaml(existingYaml: string, nodeExecPath: string, cliEntryPath: string): string {
   const raw = existingYaml.trim() ? existingYaml : '[]\n';
   const patches = parsePatches(raw);
   const eol = raw.includes('\r\n') ? '\r\n' : '\n';
@@ -155,7 +157,7 @@ function removeItems(raw: string, seq: YAMLSeq, indices: Set<number>, edits: Edi
   }
 }
 
-export function unpatchDshDesktopCordisYaml(existingYaml: string): string {
+function unpatchDshProfileCordisYaml(existingYaml: string): string {
   const raw = existingYaml.trim() ? existingYaml : '[]\n';
   const patches = parsePatches(raw);
   const edits: Edit[] = [];
@@ -174,34 +176,141 @@ export function unpatchDshDesktopCordisYaml(existingYaml: string): string {
   return applyEdits(raw, edits);
 }
 
-async function planCordis(paths: HostPathsConfig, install: boolean): Promise<FilePlanAction> {
-  const path = join(paths.dshHomeDir, 'profiles', 'desktop', 'cordis.patch.yml');
-  const stat = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+// Preserve the original desktop helper names for setup consumers.
+export {
+  patchDshProfileCordisYaml as patchDshDesktopCordisYaml,
+  unpatchDshProfileCordisYaml as unpatchDshDesktopCordisYaml,
+};
+
+async function lstatIfPresent(path: string): Promise<Stats | undefined> {
+  return lstat(path).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error;
     return undefined;
   });
+}
+
+// planManagedFile handles links at the file itself. Do not follow a linked
+// parent into another profile or package when installing or removing assets.
+async function checkDirectory(path: string): Promise<void> {
+  const stat = await lstatIfPresent(path);
+  if (stat && !stat.isDirectory()) {
+    throw createSadockError('INVALID_REQUEST', `Expected a real directory at ${path}.`);
+  }
+}
+
+type JsonObject = Record<string, unknown>;
+
+function asObject(value: unknown, field: string): JsonObject {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw createSadockError('INVALID_REQUEST', `Expected an object at ${field} in DSH profile package.json.`);
+  }
+  return value as JsonObject;
+}
+
+function editProfilePackageJson(raw: string, install: boolean): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw createSadockError('INVALID_REQUEST', 'Expected a valid JSON object in a DSH profile package.json', { cause: error });
+  }
+  const pkg = asObject(parsed, 'root');
+  const dependencies = pkg.dependencies === undefined ? {} : asObject(pkg.dependencies, 'dependencies');
+  const dsh = pkg.dsh === undefined ? {} : asObject(pkg.dsh, 'dsh');
+  const profile = dsh.profile === undefined ? {} : asObject(dsh.profile, 'dsh.profile');
+  const bundles = profile.bundles === undefined ? [] : profile.bundles;
+  if (!Array.isArray(bundles)) {
+    throw createSadockError('INVALID_REQUEST', 'Expected dsh.profile.bundles in package.json to be an array');
+  }
+  const name = DSH_UI_PLUGIN_PACKAGE_NAME;
+  const first = bundles.indexOf(name);
+  if (install) {
+    dependencies[name] = `file:./node_modules/${name}`;
+    pkg.dependencies = dependencies;
+    pkg.dsh = dsh;
+    dsh.profile = profile;
+    profile.bundles = first < 0 ? [...bundles, name] : bundles.filter((item, i) => item !== name || i === first);
+  } else {
+    // Keep the profile's empty dependencies object, and leave an unrelated
+    // manifest byte-for-byte intact on an uninstall or repeated uninstall.
+    if (!Object.hasOwn(dependencies, name) && first < 0) return raw;
+    delete dependencies[name];
+    if (first >= 0) profile.bundles = bundles.filter((item) => item !== name);
+  }
+  return JSON.stringify(pkg, null, 2) + '\n';
+}
+
+export function patchDshProfilePackageJson(existingJson: string): string {
+  return editProfilePackageJson(existingJson, true);
+}
+
+export function unpatchDshProfilePackageJson(existingJson: string): string {
+  return editProfilePackageJson(existingJson, false);
+}
+
+async function planCordis(
+  paths: HostPathsConfig,
+  path: string,
+  stat: Stats | undefined,
+  install: boolean,
+): Promise<FilePlanAction> {
   if (stat && !stat.isFile()) throw invalidPatch();
   const current = stat ? await readFile(path, 'utf8') : '';
   const base = { host: HOST, path, preserveMode: stat ? stat.mode & 0o777 : 0o600 } as const;
-  const nextContent = install ? patchDshDesktopCordisYaml(current, paths.nodeExecPath, paths.cliEntryPath)
-    : current.trim() ? unpatchDshDesktopCordisYaml(current) : current;
+  const nextContent = install ? patchDshProfileCordisYaml(current, paths.nodeExecPath, paths.cliEntryPath)
+    : current.trim() ? unpatchDshProfileCordisYaml(current) : current;
   if (nextContent === current) return { ...base, kind: 'noop', previewDiff: '' };
   return { ...base, kind: stat ? 'update' : 'create', nextContent, previewDiff: `${install ? '+' : '-'} insert: ${SERVER_ID}` };
+}
+
+async function planProfiles(paths: HostPathsConfig, install: boolean): Promise<FilePlanAction[]> {
+  const actions: FilePlanAction[] = [];
+  const profiles = join(paths.dshHomeDir, 'profiles');
+  await checkDirectory(profiles);
+  for (const profile of ['desktop', 'web']) {
+    const dir = join(profiles, profile);
+    await checkDirectory(dir);
+    const cordisPath = join(dir, 'cordis.patch.yml');
+    const packagePath = join(dir, 'package.json');
+    const cordisStat = await lstatIfPresent(cordisPath);
+    const packageStat = await lstatIfPresent(packagePath);
+    if (profile === 'web' && !cordisStat && !packageStat) continue;
+    actions.push(await planCordis(paths, cordisPath, cordisStat, install));
+    if (!packageStat?.isFile()) continue;
+
+    const modules = join(dir, 'node_modules');
+    const pluginDir = join(modules, DSH_UI_PLUGIN_PACKAGE_NAME);
+    await checkDirectory(modules);
+    await checkDirectory(pluginDir);
+    await checkDirectory(join(pluginDir, 'lib'));
+    const current = await readFile(packagePath, 'utf8');
+    const updated = install ? patchDshProfilePackageJson(current) : unpatchDshProfilePackageJson(current);
+    const manifest = await planManagedFile(HOST, packagePath, updated);
+    // Publish the registration last on install, and withdraw it first on removal.
+    if (!install) actions.push(manifest);
+    for (const [relativePath, content] of Object.entries(buildDshPluginBundleFiles(paths))) {
+      const file = join(pluginDir, relativePath);
+      actions.push(install ? await planManagedFile(HOST, file, content) : await planManagedFile(HOST, file, null, pluginDir));
+    }
+    if (install) actions.push(manifest);
+  }
+  return actions;
 }
 
 export function createDshInstaller(): HostSetupInstaller {
   return {
     host: HOST,
     async planInstall(paths, options) {
-      const actions: FilePlanAction[] = [];
-      if (!options?.syncOnly) actions.push(await planCordis(paths, true));
+      const actions = options?.syncOnly ? [] : await planProfiles(paths, true);
       const skill = join(paths.dshHomeDir, 'skills', SERVER_NAME, 'SKILL.md');
       actions.push(await planSkillCopy(HOST, paths.skillSourcePath, skill, paths.version));
       return actions;
     },
     async planUninstall(paths) {
       const dir = join(paths.dshHomeDir, 'skills', SERVER_NAME);
-      return [await planCordis(paths, false), await planSkillRemoval(HOST, join(dir, 'SKILL.md'), dir)];
+      const actions = await planProfiles(paths, false);
+      actions.push(await planSkillRemoval(HOST, join(dir, 'SKILL.md'), dir));
+      return actions;
     },
   };
 }

@@ -46,6 +46,7 @@ import {
   type InspectorSubTab,
   type JobLogEntry,
 } from '../types.js';
+import { ThreadTranscript } from './thread-transcript.js';
 
 type LogStreamFilter = 'all' | JobLogEntry['stream'];
 
@@ -119,9 +120,20 @@ function CopyableIdChip({
   );
 }
 
-export function JobInspectorSheet({ state, store, t }: ViewProps): React.JSX.Element | null {
+export function JobInspectorSheet({
+  state,
+  store,
+  t,
+  inline = false,
+  forceOpen = false,
+  onClose,
+}: ViewProps & {
+  readonly inline?: boolean;
+  readonly forceOpen?: boolean;
+  readonly onClose?: () => void;
+}): React.JSX.Element | null {
   const jobId = state.inspector.jobId;
-  const open = Boolean(jobId);
+  const open = Boolean(jobId) && (!inline || forceOpen);
 
   const [streamFilter, setStreamFilter] = React.useState<LogStreamFilter>('all');
   const [autoFollow, setAutoFollow] = React.useState(true);
@@ -238,6 +250,7 @@ export function JobInspectorSheet({ state, store, t }: ViewProps): React.JSX.Ele
       open={open}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) {
+          onClose?.();
           void store.selectJob(null);
         }
       }}
@@ -387,6 +400,7 @@ export function JobInspectorSheet({ state, store, t }: ViewProps): React.JSX.Ele
         >
           <div className="border-b border-border/70 px-5 py-2.5 overflow-x-auto">
             <TabsList>
+              <TabsTrigger value="transcript">{t('inspector.tab.transcript')}</TabsTrigger>
               <TabsTrigger value="output">{t('inspector.tab.output')}</TabsTrigger>
               <TabsTrigger value="logs">
                 <span>{t('inspector.tab.logs')}</span>
@@ -414,6 +428,10 @@ export function JobInspectorSheet({ state, store, t }: ViewProps): React.JSX.Ele
               </TabsTrigger>
             </TabsList>
           </div>
+
+          <TabsContent value="transcript" className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+            <ThreadTranscript state={state} store={store} t={t} job={job} />
+          </TabsContent>
 
           {/* 1. Output & Diagnostics */}
           <TabsContent value="output" className="min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4">

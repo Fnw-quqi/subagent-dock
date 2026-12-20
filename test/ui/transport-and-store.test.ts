@@ -14,6 +14,9 @@ import {
   type AppJobLogsResponse,
   type AppSaveConfigRequest,
   type AppSnapshot,
+  type AppThreadDetailRequest,
+  type AppThreadDetailResponse,
+  type DashboardLayoutMode,
   type IDashboardTransport,
   type JobLogEntry,
   type JobSummaryView,
@@ -235,6 +238,7 @@ function fakeTransport(overrides: Partial<IDashboardTransport> = {}): IDashboard
     dispose: () => undefined,
     submitLaunchCode: async () => undefined,
     fetchSnapshot: async () => snapshot(),
+    fetchThreadDetail: async (request) => threadDetail(request.job_id),
     fetchJobLogs: async () => ({ entries: [], has_more: false, modified_files: [], attempts: [] } as unknown as AppJobLogsResponse),
     performJobAction: async () => ({} as never),
     fetchConfig: async () => ({ config: defaultConfig, engines: [] } as unknown as AppConfigView),
@@ -571,4 +575,226 @@ test('loadConfig syncs ui preferences and rapid patchConfigImmediate edits coale
   assert.equal(store.getState().beamEnabled, true);
   assert.equal(store.getState().configDraft?.config_version, 2);
   store.stop();
+});
+
+function threadDetail(jobId: string): AppThreadDetailResponse {
+  return {
+    focus_job_id: jobId,
+    engine: 'dsh',
+    total_turns: 1,
+    turn_offset: 0,
+    has_more_turns: false,
+    turns: [
+      {
+        turn_index: 1,
+        job_id: jobId,
+        batch_id: 'batch-1',
+        name: jobId,
+        engine: 'dsh',
+        model: 'mock-model',
+        channel: 'dsh',
+        status: 'succeeded',
+        cwd: '/tmp',
+        permission_mode: 'read-only',
+        readonly_tier: 1,
+        write_paths: [],
+        prompt: `prompt of ${jobId}`,
+        steps: [{ id: 'step-1', kind: 'thinking', title: 'Thinking', summary: 'Looking at the workspace.' }],
+        attempts_count: 1,
+        created_at: '2026-01-01T00:00:00.000Z',
+        final_answer: `answer of ${jobId}`,
+        modified_files: [],
+      },
+    ],
+  };
+}
+
+const EMPTY_THREAD_DETAIL = { jobId: null, data: null, loading: false, error: null };
+
+test('DashboardStore opens on the transcript tab in auto layout and publishes layout changes to subscribers', () => {
+  const store = new DashboardStore(fakeTransport());
+  assert.equal(store.getState().inspectorTab, 'transcript');
+  assert.equal(store.getState().layoutMode, 'auto');
+  assert.deepEqual(store.getState().threadDetail, EMPTY_THREAD_DETAIL);
+  assert.equal(store.getState().actionFeedback, null);
+
+  const published: Array<{ layout: DashboardLayoutMode; tab: string }> = [];
+  store.subscribe((state) => published.push({ layout: state.layoutMode, tab: state.inspectorTab }));
+  store.setLayoutMode('companion');
+  store.setLayoutMode('full');
+  store.setInspectorTab('logs');
+  // Every state change is published as a whole, and switching the inspector tab never changes the layout.
+  assert.deepEqual(published, [
+    { layout: 'companion', tab: 'transcript' },
+    { layout: 'full', tab: 'transcript' },
+    { layout: 'full', tab: 'logs' },
+  ]);
+  assert.equal(store.getState().layoutMode, 'full');
+  assert.equal(store.getState().inspectorTab, 'logs');
+  store.stop();
+});
+
+test('selectJob fetches the thread detail for the selected job and refreshThreadDetail fetches it again', async () => {
+  const requests: AppThreadDetailRequest[] = [];
+  const store = new DashboardStore(fakeTransport({
+    fetchThreadDetail: async (request) => {
+      requests.push(request);
+      return threadDetail(request.job_id);
+    },
+  }));
+
+  await store.selectJob('job-a');
+  assert.deepEqual(requests, [{ job_id: 'job-a' }]);
+  assert.equal(store.getState().inspector.jobId, 'job-a');
+  assert.deepEqual(store.getState().threadDetail, { jobId: 'job-a', data: threadDetail('job-a'), loading: false, error: null });
+
+  await store.refreshThreadDetail();
+  assert.deepEqual(requests, [{ job_id: 'job-a' }, { job_id: 'job-a' }]);
+  assert.equal(store.getState().threadDetail.data?.turns[0]?.final_answer, 'answer of job-a');
+
+  await store.selectJob(null);
+  assert.equal(requests.length, 2, 'clearing the selection must not fetch anything');
+  assert.deepEqual(store.getState().threadDetail, EMPTY_THREAD_DETAIL);
+  assert.equal(store.getState().inspector.jobId, null);
+  store.stop();
+});
+
+test('a slow thread-detail response never overwrites the job selected afterwards', async () => {
+  const slow = deferred<AppThreadDetailResponse>();
+  const store = new DashboardStore(fakeTransport({
+    fetchThreadDetail: (request) => (request.job_id === 'job-slow' ? slow.promise : Promise.resolve(threadDetail(request.job_id))),
+  }));
+
+  const slowSelection = store.selectJob('job-slow');
+  await waitFor(() => store.getState().threadDetail.loading, 'the slow thread request to start');
+  await store.selectJob('job-fast');
+  assert.equal(store.getState().threadDetail.data?.focus_job_id, 'job-fast');
+
+  slow.resolve(threadDetail('job-slow'));
+  await slowSelection;
+  assert.equal(store.getState().threadDetail.jobId, 'job-fast');
+  assert.equal(store.getState().threadDetail.data?.focus_job_id, 'job-fast');
+  assert.equal(store.getState().threadDetail.loading, false);
+  assert.equal(store.getState().threadDetail.error, null);
+  store.stop();
+});
+
+test('thread detail reports transport failures in state and stays empty when the transport cannot serve it', async () => {
+  const failing = new DashboardStore(fakeTransport({
+    fetchThreadDetail: async () => {
+      throw new Error('daemon unavailable');
+    },
+  }));
+  await failing.selectJob('job-a');
+  assert.deepEqual(failing.getState().threadDetail, { jobId: 'job-a', data: null, loading: false, error: 'daemon unavailable' });
+  failing.stop();
+
+  // A transport built before the method existed, or one whose daemon never serves thread detail.
+  const withoutThreadDetail: Partial<IDashboardTransport> = { ...fakeTransport() };
+  delete withoutThreadDetail.fetchThreadDetail;
+  const unsupported = new DashboardStore(withoutThreadDetail as IDashboardTransport);
+  await unsupported.selectJob('job-b');
+  assert.equal(unsupported.getState().inspector.jobId, 'job-b');
+  assert.deepEqual(unsupported.getState().threadDetail, { jobId: 'job-b', data: null, loading: false, error: null });
+  unsupported.stop();
+});
+
+test('attachToHostContext forwards label and text verbatim and reports acceptance, refusal and host errors', async () => {
+  const forwarded: Array<{ readonly label: string; readonly text: string }> = [];
+  let behaviour: 'accept' | 'refuse' | 'throw' = 'accept';
+  const store = new DashboardStore(fakeTransport({
+    canAttachHostContext: () => true,
+    attachHostContext: async (input) => {
+      forwarded.push({ label: input.label, text: input.text });
+      if (behaviour === 'throw') throw new Error('host rejected the context');
+      return behaviour === 'accept';
+    },
+  }));
+  assert.equal(store.canAttachHostContext(), true);
+
+  const text = 'line one\nline "quoted" \\ backslash ${not a template}';
+  assert.equal(await store.attachToHostContext('Thread transcript', text), true);
+  assert.deepEqual(forwarded, [{ label: 'Thread transcript', text }]);
+  const accepted = store.getState().actionFeedback;
+  assert.equal(accepted?.ok, true);
+  assert.ok(typeof accepted?.message === 'string' && accepted.message.length > 0);
+
+  behaviour = 'refuse';
+  assert.equal(await store.attachToHostContext('Thread transcript', text), false);
+  const refused = store.getState().actionFeedback;
+  assert.equal(refused?.ok, false);
+  assert.ok(typeof refused?.message === 'string' && refused.message.length > 0);
+  assert.notDeepEqual(refused, accepted);
+
+  behaviour = 'throw';
+  assert.equal(await store.attachToHostContext('Thread transcript', text), false);
+  assert.deepEqual(store.getState().actionFeedback, { ok: false, message: 'host rejected the context' });
+  assert.equal(forwarded.length, 3);
+
+  // Blank text is refused locally: the host is never contacted.
+  assert.equal(await store.attachToHostContext('Thread transcript', '   \n '), false);
+  assert.equal(forwarded.length, 3);
+  const blank = store.getState().actionFeedback;
+  assert.equal(blank?.ok, false);
+  assert.ok(typeof blank?.message === 'string' && blank.message.length > 0);
+  store.stop();
+});
+
+test('attachToHostContext degrades to a local refusal when the transport cannot attach', async () => {
+  const withoutAttach = new DashboardStore(fakeTransport({ canAttachHostContext: () => true }));
+  assert.equal(withoutAttach.canAttachHostContext(), true);
+  assert.equal(await withoutAttach.attachToHostContext('label', 'text'), false);
+  const missing = withoutAttach.getState().actionFeedback;
+  assert.equal(missing?.ok, false);
+  assert.ok(typeof missing?.message === 'string' && missing.message.length > 0);
+  withoutAttach.stop();
+
+  const plain = new DashboardStore(fakeTransport());
+  assert.equal(plain.canAttachHostContext(), false);
+  assert.equal(await plain.attachToHostContext('label', 'text'), false);
+  plain.stop();
+
+  const broken = new DashboardStore(fakeTransport({
+    canAttachHostContext: () => {
+      throw new Error('capabilities unavailable');
+    },
+  }));
+  assert.equal(broken.canAttachHostContext(), false);
+  broken.stop();
+});
+
+test('web transport fetchThreadDetail authenticates the request and unwraps the thread payload', async () => {
+  const requests: Array<{ url: string; init: RequestInit }> = [];
+  let rejectNext = false;
+  const transport = new WebLoopbackDashboardTransport({
+    location: { hash: '#code=test123', pathname: '/dashboard', search: '' },
+    history: { replaceState: () => undefined },
+    eventSourceFactory: null,
+    fetchImpl: async (url, init) => {
+      requests.push({ url, init });
+      if (url === '/auth/exchange') {
+        return response(200, { data: { bearerToken: 'memory-token' } });
+      }
+      const [path, query = ''] = url.split('?');
+      assert.equal(path, '/api/v1/app/thread-detail');
+      // The request method is an internal choice; only the path, arguments and token are part of the contract.
+      const raw = init.method === 'GET'
+        ? Object.fromEntries(new URLSearchParams(query))
+        : (JSON.parse(String(init.body)) as Record<string, unknown>);
+      const args = Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, String(value)]));
+      assert.deepEqual(args, { job_id: 'job-a', turn_offset: '2' });
+      assert.equal((init.headers as Record<string, string>)['x-sadock-token'], 'memory-token');
+      return rejectNext
+        ? response(404, { error: { code: 'NOT_FOUND', message: 'unknown job' } })
+        : response(200, { data: threadDetail('job-a') });
+    },
+  });
+  await transport.connect();
+  assert.equal(transport.getAuthState(), 'authenticated');
+
+  assert.deepEqual(await transport.fetchThreadDetail({ job_id: 'job-a', turn_offset: 2 }), threadDetail('job-a'));
+  rejectNext = true;
+  await assert.rejects(transport.fetchThreadDetail({ job_id: 'job-a', turn_offset: 2 }), { code: 'NOT_FOUND', status: 404 });
+  assert.equal(requests.length, 3, 'auth exchange plus exactly one request per call');
+  transport.dispose();
 });

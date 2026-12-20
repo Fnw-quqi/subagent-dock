@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   ChannelHealthViewSchema,
   DaemonInfoSchema,
+  EngineKindSchema,
   EngineProbeInfoSchema,
   JobAttemptRecordSchema,
   JobLogEntrySchema,
@@ -10,6 +11,7 @@ import {
   NonNegativeIntSchema,
   PositiveIntSchema,
   SlotSummarySchema,
+  ThreadTurnViewSchema,
   TokenUsageSummarySchema,
 } from './common.js';
 import { SadockConfigSchema, UiSafeConfigPatchSchema, UiSafeConfigSchema } from './config.js';
@@ -50,6 +52,22 @@ export const AppJobLogsOutputSchema = z.object({
   attempts: z.array(JobAttemptRecordSchema),
 }).strict();
 
+export const AppThreadDetailInputSchema = z.object({
+  job_id: NonEmptyStringSchema,
+  turn_offset: NonNegativeIntSchema.optional(),
+  max_turns: PositiveIntSchema.max(24).optional(),
+}).strict();
+
+export const AppThreadDetailOutputSchema = z.object({
+  focus_job_id: NonEmptyStringSchema,
+  engine: EngineKindSchema,
+  session_id: NonEmptyStringSchema.optional(),
+  total_turns: PositiveIntSchema,
+  turn_offset: NonNegativeIntSchema,
+  has_more_turns: z.boolean(),
+  turns: z.array(ThreadTurnViewSchema),
+}).strict();
+
 export const AppJobActionInputSchema = z.object({
   action: z.enum(['cancel', 'cancel_all', 'retry', 'reset_breaker']),
   target_id: NonEmptyStringSchema.optional(),
@@ -88,6 +106,7 @@ export const AppProbeEnginesOutputSchema = z.object({ engines: z.array(EnginePro
 export const APP_TOOL_SCHEMAS = {
   app_snapshot: { input: AppSnapshotInputSchema, output: AppSnapshotOutputSchema },
   app_job_logs: { input: AppJobLogsInputSchema, output: AppJobLogsOutputSchema },
+  app_thread_detail: { input: AppThreadDetailInputSchema, output: AppThreadDetailOutputSchema },
   app_job_action: { input: AppJobActionInputSchema, output: AppJobActionOutputSchema },
   app_get_config: { input: AppGetConfigInputSchema, output: AppGetConfigOutputSchema },
   app_save_config: { input: AppSaveConfigInputSchema, output: AppSaveConfigOutputSchema },

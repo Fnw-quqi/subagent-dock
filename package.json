@@ -41,7 +41,8 @@
   ],
   "scripts": {
     "build:ui": "node scripts/build-ui.mjs",
-    "build": "tsc -p tsconfig.json && node scripts/build-ui.mjs",
+    "build:dsh-plugin": "node scripts/build-dsh-plugin.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/build-ui.mjs && node scripts/build-dsh-plugin.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "npm run build && tsc -p tsconfig.test.json && node --test \"dist-test/test/**/*.test.js\""
   },

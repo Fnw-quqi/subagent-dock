@@ -11,6 +11,8 @@ import type {
   AppSaveConfigResponse,
   AppSnapshot,
   AppSnapshotRequest,
+  AppThreadDetailRequest,
+  AppThreadDetailResponse,
   BreakerState,
   ChannelHealthView,
   ChannelRule,
@@ -29,6 +31,10 @@ import type {
   SideEffectEvidence,
   SlotSummary,
   TokenUsageSummary,
+  ThreadTurnView,
+  TranscriptStep,
+  TranscriptStepKind,
+  TranscriptStepStatus,
   UiBeamPalette,
   UiLanguage,
   UiPreferences,
@@ -50,6 +56,8 @@ export type {
   AppSaveConfigResponse,
   AppSnapshot,
   AppSnapshotRequest,
+  AppThreadDetailRequest,
+  AppThreadDetailResponse,
   BreakerState,
   ChannelHealthView,
   ChannelRule,
@@ -69,6 +77,10 @@ export type {
   SideEffectEvidence,
   SlotSummary,
   TokenUsageSummary,
+  ThreadTurnView,
+  TranscriptStep,
+  TranscriptStepKind,
+  TranscriptStepStatus,
   UiBeamPalette,
   UiLanguage,
   UiPreferences,
@@ -167,12 +179,15 @@ export interface IDashboardTransport {
   submitLaunchCode(code: string): Promise<void>;
   fetchSnapshot(sinceVersion?: number): Promise<AppSnapshot>;
   fetchJobLogs(req: AppJobLogsRequest): Promise<AppJobLogsResponse>;
+  fetchThreadDetail(req: AppThreadDetailRequest): Promise<AppThreadDetailResponse>;
   performJobAction(req: AppJobActionRequest): Promise<AppJobActionResponse>;
   fetchConfig(): Promise<AppConfigView>;
   saveConfig(req: AppSaveConfigRequest): Promise<AppSaveConfigResponse>;
   probeEngines(): Promise<AppProbeEnginesResponse>;
   subscribeLiveEvents(listener: (event: LiveStreamEvent) => void): () => void;
   openWorkspaceFile?(filePath: string): Promise<boolean>;
+  canAttachHostContext?(): boolean;
+  attachHostContext?(input: { readonly label: string; readonly text: string }): Promise<boolean>;
 }
 
 export type ActiveDashboardTab = 'overview' | 'jobs' | 'channels' | 'settings';
@@ -181,7 +196,8 @@ export type ThemePreference = UiThemePreference;
 export type OverviewTimeWindow = 'today' | '24h' | '7d' | 'all';
 export type OverviewHeatmapMetric = 'jobs' | 'tokens' | 'duration';
 export type SettingsSubTab = 'general' | 'allowlist' | 'channels' | 'resilience';
-export type InspectorSubTab = 'output' | 'logs' | 'attempts' | 'files';
+export type InspectorSubTab = 'transcript' | 'output' | 'logs' | 'attempts' | 'files';
+export type DashboardLayoutMode = 'auto' | 'companion' | 'full';
 export type AutoSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
 
 export type JobFilterStatus =
@@ -199,6 +215,13 @@ export interface InspectorState {
   readonly hasMore: boolean;
   readonly modifiedFiles: readonly string[];
   readonly attempts: readonly JobAttemptRecord[];
+  readonly loading: boolean;
+  readonly error: string | null;
+}
+
+export interface ThreadDetailState {
+  readonly jobId: string | null;
+  readonly data: AppThreadDetailResponse | null;
   readonly loading: boolean;
   readonly error: string | null;
 }
@@ -238,6 +261,8 @@ export interface DashboardState {
   readonly actionFeedback: ActionFeedbackState | null;
   readonly inspector: InspectorState;
   readonly inspectorTab: InspectorSubTab;
+  readonly layoutMode: DashboardLayoutMode;
+  readonly threadDetail: ThreadDetailState;
   readonly configView: AppConfigView | null;
   readonly configDraft: UiSafeConfig | null;
   readonly configDirty: boolean;
@@ -267,11 +292,13 @@ export interface IDashboardStore {
   setSettingsTab(tab: SettingsSubTab): void;
   setSettingsSearch(query: string): void;
   setInspectorTab(tab: InspectorSubTab): void;
+  setLayoutMode(mode: DashboardLayoutMode): void;
   submitLaunchCode(code: string): Promise<boolean>;
   refreshSnapshotNow(): Promise<void>;
   selectJob(jobId: string | null): Promise<void>;
   loadMoreJobLogs(): Promise<void>;
   refreshInspectorLogs(): Promise<void>;
+  refreshThreadDetail(): Promise<void>;
   runJobAction(action: AppJobActionType, targetId?: string): Promise<boolean>;
   loadConfig(): Promise<void>;
   updateConfigDraft(mutator: (draft: UiSafeConfig) => UiSafeConfig): void;
@@ -281,6 +308,8 @@ export interface IDashboardStore {
   resolveConfigConflictReload(): Promise<void>;
   probeEnginesNow(): Promise<void>;
   openModifiedFile(filePath: string): Promise<boolean>;
+  canAttachHostContext(): boolean;
+  attachToHostContext(label: string, text: string): Promise<boolean>;
   getInFlightSnapshotCount(): number;
 }
 

@@ -30,7 +30,7 @@ flowchart TD
     subgraph Hosts["Multi-Host Clients (Zero-Symlink Config + 180s Tool Timeout)"]
         AGY["Antigravity (Isolated AGY Plugin)"]
         CDX["OpenAI Codex (config.toml)"]
-        DSH["DSH Desktop (desktop/cordis.patch.yml only)"]
+        DSH["DSH Desktop / Web (desktop/web profile + native sidebar plugin)"]
     end
 
     subgraph Bridges["Thin Stdio MCP Bridges (Absolute node + dist/cli.js)"]
@@ -40,7 +40,7 @@ flowchart TD
     end
 
     subgraph Daemon["Single Local Daemon sadock-daemon (127.0.0.1 + Memory Bearer Auth)"]
-        API["6 Orthogonal Core MCP Tools + 6 App-Only Private Tools"]
+        API["6 Orthogonal Core MCP Tools + 7 App-Only Private Tools"]
         FSM["Single-Actor CAS State Machine (Tracks R/A/B + 3-State Breakers + 2-Level Pool)"]
         CFG["Optimistic Version-Locked Config (~/.subagent-dock/config.yaml)"]
         LEDGER["Idempotency & Run Ledger (~/.subagent-dock/ledger/)"]
@@ -93,15 +93,15 @@ flowchart TD
 ### Installation
 
 ```bash
-# Install globally from npm
-npm install -g subagent-dock
-
-# Or build from source
+# Build from source (recommended; npm package is not published yet)
 git clone https://github.com/Fnw-quqi/subagent-dock.git
 cd subagent-dock
 npm ci
 npm run build
 npm link
+
+# Install globally from npm (coming soon — pending publish)
+# npm install -g subagent-dock
 ```
 
 ### Safe Cross-Host Onboarding: `sadock setup`
@@ -135,7 +135,7 @@ sadock uninstall --host=all
    - Applies a **format-preserving TOML section patch + round-trip parse validation** to `~/.codex/config.toml` (`[mcp_servers.subagent-dock]`, `--host=codex`, **`tool_timeout_sec = 180`**) and installs `~/.codex/skills/subagent-dock/SKILL.md`.
    - Preserves existing comments, formatting, other MCP entries, and strict file modes (such as `0600`), re-verifying `isSymbolicLink() === false` via `lstat` after writing.
 3. **DeepSeek Harness (`--host=dsh`)**:
-   - Uses a **YAML 1.2 CST-preserving patcher** (retaining comments, `!!js` tags, and `"off"` keys) to mount an isolated MCP client entry **strictly and exclusively** in `~/.dsh/profiles/desktop/cordis.patch.yml` (`--host=dsh`, `180s` timeout) alongside `~/.dsh/skills/subagent-dock/SKILL.md`.
+   - Uses a **YAML 1.2 CST-preserving patcher** (retaining comments, `!!js` tags, and `"off"` keys) to mount an isolated MCP client entry in `~/.dsh/profiles/desktop/` (and `web/` when present) (`cordis.patch.yml`, `--host=dsh`, `180s` timeout), installs the native right-sidebar companion plugin `dsh-plugin-subagent-dock` when `package.json` is present, and copies `~/.dsh/skills/subagent-dock/SKILL.md`.
    - **Never overwrites** `mcp-manager` and **never touches** `headless` or `acp` profiles — physically preventing DSH worker subagents from recursively mounting `sadock`.
 
 Before applying any non-noop change, `sadock` snapshots original file bytes, permission modes, and a `0600` `manifest.json` under `~/.subagent-dock/backups/<setup|uninstall>-<compact-UTC-timestamp>-<nonce>/`. Any mid-flight error immediately restores every touched file from that snapshot before surfacing the error.
@@ -198,14 +198,20 @@ Every tool schema and TypeScript type is derived from a single **Zod source of t
 
 ## Dual-Mode Bilingual Dashboard & Local Security Model
 
-One self-contained HTML bundle (`< 512 KiB`, zero external CDNs, strict CSP, no `localStorage`, instant **简体中文 / English** switcher) powers two host modes automatically:
+One self-contained HTML bundle built on **React 19 + `shadcn/ui` (`@radix-ui/*`) + Tailwind CSS v4 + `lucide-react`** (`< 1.5 MiB` budget, zero external CDNs, strict CSP, no `localStorage` or cookies, instant **简体中文 / English** switcher, and light/dark/system themes) adapts automatically across host surfaces:
 
 1. **Antigravity Native `ui://` Sidebar (`aux_pane` + `global`)**:
-   - Communicates over `@modelcontextprotocol/ext-apps` `postMessage` using private `app_*` tools (`visibility: ["app"]`, hidden from host LLMs) with strict single-flight incremental polling (`1.5s` active / `5s` idle) and cursor-paginated logs.
-2. **Cross-Host Local Web GUI (`http://127.0.0.1:<port>/`)**:
+   - Communicates over `@modelcontextprotocol/ext-apps` `postMessage` using private `app_*` tools (`visibility: ["app"]`, hidden from host LLMs) with strict single-flight incremental polling (`1.5s` active / `5s` idle) and cursor-paginated logs/transcripts.
+2. **DeepSeek Harness Native Right-Sidebar Plugin (`dsh-plugin-subagent-dock`)**:
+   - Installed automatically into `desktop` (and `web`, when present) profiles by `sadock setup --host=dsh`. Reuses the exact same single-file bundle inside a `sandbox="allow-scripts"` `iframe`, bridging `app_*` tools over host RPC with a narrow companion pane and thread transcript inspection (`app_thread_detail`).
+3. **Cross-Host Local Web GUI (`http://127.0.0.1:<port>/`)**:
    - Uses same-origin HTTP endpoints + **SSE live streaming** (automatically falling back to single-flight polling on disconnect).
-   - **Live Monitor & Light Control**: 12-slot utilization bar, channel health lights, duration/token/backoff countdowns, read-only tier badges, `.zstd` XXH64 evidence chips, cursor log drawer, and modified-file inspector — plus one-click single/all job cancel, failed-shard retry, and circuit-breaker reset.
-   - **Safe Visual Settings (Zero-YAML Editing)**: Version-locked (`config_version`) visual editor for engine discovery status, grouped model allowlists, per-channel concurrency/idle/breaker/fallback rules, and global defaults.
+
+Includes a **4-tab responsive workspace** (centered layout on wide viewports, fluid compact cards and companion pane in narrow sidebars; see [docs/UI_REDESIGN.md](./docs/UI_REDESIGN.md)):
+- **Overview**: Time-window and engine filters, KPI cards (slots, jobs, tokens) with SVG sparklines, activity heatmap, model/channel health timeline, and active job spotlight.
+- **Jobs**: Multi-filter pill bar and high-density table with one-click single/all cancel and manual retry; slide-over inspector drawer covering output & diagnostics, live logs, thread transcript turns, attempt evidence trail (with `.zstd` XXH64 chips), and modified files.
+- **Channels & Engines**: Read-only DSH/Codex binary discovery and sandbox-tier (`Tier 1/2/3`) cards with async re-probe, plus real-time channel concurrency and 3-state circuit-breaker matrix with one-click reset.
+- **Settings**: Optimistic version-locked (`config_version`) visual editor with zero YAML editing — general & appearance (theme and glow presets), model allowlists, channel/breaker rules (including a generic `fragile-relay/*` preset template), and resilience/daemon defaults.
 
 ### Hardened Loopback Security Model
 
@@ -226,9 +232,9 @@ One self-contained HTML bundle (`< 512 KiB`, zero external CDNs, strict CSP, no 
 
 ## Roadmap
 
-- **`v0.1.0` (Current Release)**: Cross-platform (`macOS` + `Windows`) local daemon, zero-upstream-dependency `codex exec` + DSH `headless` drivers, 6 orthogonal MCP tools, single-actor CAS resilience engine with multi-frame `.zstd` XXH64 verification, bilingual AGY `ui://` sidebar + local Web GUI (live monitor + safe visual settings), and format-preserving `sadock setup` / `uninstall`.
+- **`v0.1.0` (Current Release)**: Cross-platform (`macOS` + `Windows`) local daemon, zero-upstream-dependency `codex exec` + DSH `headless` drivers, 6 orthogonal MCP tools + 7 app-only private tools, single-actor CAS resilience engine with multi-frame `.zstd` XXH64 verification, React 19 / `shadcn/ui` 4-tab bilingual single-file dashboard (AGY `ui://` sidebar + DSH native right-sidebar plugin + local Web GUI), and format-preserving `sadock setup` / `uninstall`.
 - **`v0.1.x` (Near-Term Polish & Resilience)**: Add an optional `--codex-model <slug>` flag (and lightweight low-effort probe model support) to `sadock config probe --verify-sandbox` so upstream capacity spikes on the default Codex model (`Selected model is at capacity`) cannot stall the two-round read-only sandbox verification or block `engine-probes.json` caching; surface cached sandbox verification status and a one-click re-verify trigger in the dashboard settings view.
-- **`v0.2` (Multi-CLI Ecosystem Expansion)**: Isolated [`@enderfga/claw-orchestrator`](https://github.com/Enderfga/claw-orchestrator) (MIT) integration under strict guardrails (no upstream `SessionManager`, root exports only, `sadock`-owned `write_paths` admission, and strict `thread.id === requested_session_id` verification) for optional `codex app-server`, AGY CLI, and additional coding CLIs (Claude Code / OpenCode / Grok), native sidebar shells for Codex desktop and DSH Cordis reusing the same single-file frontend, and opt-in advanced toolsets.
+- **`v0.2` (Multi-CLI Ecosystem Expansion)**: Isolated [`@enderfga/claw-orchestrator`](https://github.com/Enderfga/claw-orchestrator) (MIT) integration under strict guardrails (no upstream `SessionManager`, root exports only, `sadock`-owned `write_paths` admission, and strict `thread.id === requested_session_id` verification) for optional `codex app-server`, AGY CLI, and additional coding CLIs (Claude Code / OpenCode / Grok), native sidebar shell for Codex desktop reusing the same single-file frontend, and opt-in advanced toolsets.
 
 See [docs/PRD.md](./docs/PRD.md) for the complete architecture specification, state-transition table, canonical error taxonomy, and security contracts.
 
