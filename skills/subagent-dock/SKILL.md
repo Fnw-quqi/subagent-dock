@@ -29,6 +29,6 @@ Use `sadock`'s 6 orthogonal MCP tools whenever splitting work across parallel or
 - Use native interactive selection cards on **AGY**, or concise numbered text confirmation on **Codex / DSH**; dispatch only after user confirmation. / **AGY** 使用原生交互卡片选型，**Codex / DSH** 使用精简编号文本确认，确认后再调用 `sadock_dispatch`。
 
 ## 3. Explicit Autopilot / Unattended Mode / 显式无人值守直发模式
-- Skip interactive model confirmation ONLY when the user explicitly requests autopilot/direct dispatch or inside an unattended goal loop (e.g., `/goal` or scheduled runs). / 仅当用户明确指示直发/全自动，或处于无人值守循环（如 `/goal`、定时任务）时跳过确认。
+- Skip initial model confirmation ONLY on scheduled background runs or when the user explicitly asks to skip model selection; `/goal` still requires one upfront pipeline model confirmation before running all remaining waves unattended. / 仅后台定时触发或用户显式声明“免选型/直接按推荐派发”时跳过首次选型；带 `/goal` 启动时开机首轮仍必弹 1 次总选型卡，拍板后全波次再进入无人值守续跑。
 - Still probe `sadock_list_models` (or respect circuit breakers), validate write-set isolation, and dispatch directly using the user's configured default routing profiles. / 仍须遵守熔断与写集互斥校验，并按本地已配置的默认路由策略直接调用 `sadock_dispatch`。
 - Report the `batch_id`, per-shard outcomes, and token-free `sadock_dashboard` URL upon completion; never fabricate silent model fallbacks when a channel is frozen. / 完成后汇报 `batch_id`、各分片结果与看板链接；渠道熔断冻结时禁止私自静默换模。
