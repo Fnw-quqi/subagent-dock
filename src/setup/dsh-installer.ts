@@ -120,7 +120,15 @@ function patchDshProfileCordisYaml(existingYaml: string, nodeExecPath: string, c
     for (const plugin of insertsOf(item)?.items ?? []) {
       if (!isMap(plugin) || plugin.get('id') === 'mcp-manager') continue;
       const config = plugin.get('config', true);
-      if (plugin.get('id') === SERVER_ID || (isMap(config) && config.get('serverName') === SERVER_NAME)) {
+      const id = plugin.get('id');
+      const sameServerName = isMap(config) && config.get('serverName') === SERVER_NAME;
+      if (sameServerName && id !== SERVER_ID) {
+        throw createSadockError(
+          'INVALID_REQUEST',
+          `Refusing to take over a DSH connector with serverName=${SERVER_NAME} and a different id. Remove or rename the existing connector first.`,
+        );
+      }
+      if (id === SERVER_ID) {
         updatePlugin(raw, plugin, fields, eol, edits);
       }
     }

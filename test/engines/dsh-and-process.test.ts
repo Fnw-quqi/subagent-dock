@@ -373,18 +373,29 @@ process.stdin.on('end', () => {
   assert.equal(echoExit.stdoutTail, Buffer.from(payload).subarray(-16 * 1024).toString('utf8'));
   assert.equal(echoExit.stderrTail, `BYTES:${Buffer.byteLength(payload, 'utf8')}`);
 
-  const longLineParts: string[] = [];
+  const longLineParts: Array<{ text: string; truncated?: boolean }> = [];
   const longLineHandle = await runner.spawn({
     command: process.execPath,
     args: ['-e', "process.stdout.write('x'.repeat(2 * 1024 * 1024))"],
     cwd: dir,
-    onStdoutLine: (line) => longLineParts.push(line),
+    onStdoutLine: (line, truncated) => longLineParts.push({ text: line, ...(truncated === undefined ? {} : { truncated }) }),
   });
   box.pid(longLineHandle.pid);
   await longLineHandle.exit;
   assert.ok(longLineParts.length >= 2);
-  assert.ok(longLineParts.every((part) => part.length <= 1024 * 1024));
-  assert.equal(longLineParts.join(''), 'x'.repeat(2 * 1024 * 1024));
+  assert.ok(longLineParts.every((part) => part.text.length <= 1024 * 1024));
+  assert.ok(longLineParts.every((part) => part.truncated === true));
+  assert.equal(longLineParts.map((part) => part.text).join(''), 'x'.repeat(2 * 1024 * 1024));
+
+  const closedStdinHandle = await runner.spawn({
+    command: process.execPath,
+    args: ['-e', "process.stdin.destroy(); process.stdout.write('closed\\n'); setTimeout(() => process.exit(0), 50)"],
+    cwd: dir,
+    stdinText: 'x'.repeat(2 * 1024 * 1024),
+  });
+  box.pid(closedStdinHandle.pid);
+  const closedStdinExit = await closedStdinHandle.exit;
+  assert.equal(closedStdinExit.exitCode, 0);
 
   const streamOut = join(dir, 'stream.out');
   const streamErr = join(dir, 'stream.err');
@@ -446,6 +457,17 @@ setInterval(() => {}, 1e9);
   assert.equal(alive(hangHandle.pid), false);
   assert.match(await readFile(hangOut, 'utf8'), /alive/);
   assert.match(await readFile(hangErr, 'utf8'), /err-alive/);
+
+  const cancelHandle = await runner.spawn({
+    command: process.execPath, args: [hang], cwd: dir, timeoutMs: 50, killGraceMs: 200,
+  });
+  box.pid(cancelHandle.pid);
+  const stopPromise = cancelHandle.stop('user-cancel');
+  await delay(100);
+  await stopPromise;
+  const cancelExit = await cancelHandle.exit;
+  assert.equal(cancelExit.stoppedByCaller, true);
+  assert.equal(cancelExit.timedOut, false);
 });
 
 test('parseDshDumpConfig splits allowlisted models from the non-allowlisted summary', () => {
@@ -711,6 +733,13 @@ process.stdin.on('end', () => {
     setInterval(() => {}, 1e9);
     return;
   }
+  if (stdin.includes('MODE=rate-live-tool')) {
+    process.stdout.write(JSON.stringify({ type: 'toolcall', tool: 'write', input: { path: 'a.txt' } }) + '\\n', () => {
+      process.stderr.write('HTTP 429 too many requests\\n');
+      process.exit(1);
+    });
+    return;
+  }
   if (stdin.includes('MODE=rate')) {
     process.stderr.write('HTTP 429 too many requests\\n');
     process.exit(1);
@@ -928,6 +957,20 @@ test('verified multi-frame archive admits a writable 429 into BackoffR; a trunca
   assert.equal(canEnterBackoffR({
     readonlyTier: 1, permissionMode: 'workspace-write', evidence: goodOutcome.side_effect_evidence,
   }).allowed, true);
+
+  const liveToolLogs: Array<{ stream: string; text: string }> = [];
+  const liveTool = await direct.spawnAttempt(attemptCtx(join(dir, 'good-live-tool'), {
+    prompt: `MODE=rate-live-tool ARCHIVE=${goodArchive}`,
+    onLog: (entry) => liveToolLogs.push(entry),
+  }));
+  box.pid(liveTool.fingerprint.pid);
+  const liveToolOutcome = await liveTool.result;
+  assert.ok(liveToolLogs.some((entry) => entry.text.includes('toolcall')), JSON.stringify(liveToolLogs));
+  assert.equal(liveToolOutcome.side_effect_evidence.tool_call_count, 1);
+  assert.equal(liveToolOutcome.side_effect_evidence.kind, 'none');
+  assert.equal(canEnterBackoffR({
+    readonlyTier: 1, permissionMode: 'workspace-write', evidence: liveToolOutcome.side_effect_evidence,
+  }).allowed, false);
 
   const badDirect = await direct.spawnAttempt(attemptCtx(join(dir, 'bad'), {
     prompt: `MODE=rate ARCHIVE=${badArchive}`,

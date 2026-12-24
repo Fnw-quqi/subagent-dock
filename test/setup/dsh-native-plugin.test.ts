@@ -10,6 +10,7 @@ import * as ts from 'typescript';
 import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from 'yaml';
 import { DshHeadlessDriver } from '../../src/engines/dsh-driver.js';
 import type { EngineAttemptContext } from '../../src/shared/contracts.js';
+import { patchDshDesktopCordisYaml } from '../../src/setup/dsh-installer.js';
 import {
   DSH_UI_PLUGIN_ENTRY_ID,
   DSH_UI_PLUGIN_PACKAGE_NAME,
@@ -32,6 +33,14 @@ const canonicalJson = (value: unknown): string => `${JSON.stringify(value, null,
 const profileSentinel = (name: string): string => `- id: ${name}-only\n  config:\n    note: never touched\n`;
 const pluginFile = (profileDir: string, ...names: string[]): string =>
   join(profileDir, 'node_modules', DSH_UI_PLUGIN_PACKAGE_NAME, ...names);
+
+test('DSH setup refuses to take over a connector with the same serverName but a different id', () => {
+  const existing = `- insert:\n    - id: user-owned-dock\n      name: "@deepseek-ai/dsh-mcp-manager/server"\n      config:\n        serverName: subagent-dock\n        transport: stdio\n`;
+  assert.throws(
+    () => patchDshDesktopCordisYaml(existing, '/bin/node', '/opt/subagent-dock/dist/cli.js'),
+    /Refusing to take over a DSH connector/,
+  );
+});
 
 function fileOf(files: Readonly<Record<string, string>>, name: string): string {
   const content = files[name];

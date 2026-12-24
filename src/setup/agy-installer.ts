@@ -39,8 +39,11 @@ function pluginPaths(paths: HostPathsConfig) {
 export function createAgyInstaller(): HostSetupInstaller {
   return {
     host: 'agy',
-    async planInstall(paths) {
+    async planInstall(paths, options) {
       const files = pluginPaths(paths);
+      if (options?.syncOnly === true) {
+        return [await planSkillCopy('agy', paths.skillSourcePath, files.skill, paths.version)];
+      }
       const manifest = {
         name: 'subagent-dock',
         displayName: 'Subagent Dock',

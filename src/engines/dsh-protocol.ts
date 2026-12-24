@@ -315,6 +315,7 @@ export interface DshStreamState {
   tool_call_count: number; final_answer?: string; draft_answer: string; modified_files: string[];
   usage?: TokenUsageSummary; progress_made: boolean; stream_complete: boolean; turn_started?: boolean;
   final_reason?: string; error_code?: string; error_text?: string;
+  protocol_truncated?: boolean;
 }
 
 export function createDshStreamState(): DshStreamState {
@@ -340,7 +341,8 @@ function textOf(value: unknown): string | undefined {
 }
 
 /** Accumulates one stream line (stdout or stderr); non-JSON lines are ignored. */
-export function parseDshJsonLine(state: DshStreamState, line: string): DshStreamState {
+export function parseDshJsonLine(state: DshStreamState, line: string, truncated = false): DshStreamState {
+  if (truncated) state.protocol_truncated = true;
   const text = line.trim();
   let event: unknown;
   try { event = text.startsWith('{') ? JSON.parse(text) : undefined; } catch { return state; }

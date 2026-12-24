@@ -243,7 +243,7 @@ function captureLimited(buffers: CaptureBuffers | undefined, key: 'stdout' | 'st
   }
 }
 
-function makeLineHandler(callback: ((line: string) => void) | undefined): LineAccumulator {
+function makeLineHandler(callback: ((line: string, truncated?: boolean) => void) | undefined): LineAccumulator {
   const decoder = new StringDecoder('utf8');
   let pending = '';
   const emitBounded = (final: boolean): void => {
@@ -251,7 +251,7 @@ function makeLineHandler(callback: ((line: string) => void) | undefined): LineAc
       const length = pending.length >= MAX_LINE_CHARS ? MAX_LINE_CHARS : pending.length;
       const segment = pending.slice(0, length);
       pending = pending.slice(length);
-      callback?.(segment.replace(/\r$/, ''));
+      callback?.(segment.replace(/\r$/, ''), true);
     }
   };
   const consume = (text: string): void => {
@@ -262,7 +262,7 @@ function makeLineHandler(callback: ((line: string) => void) | undefined): LineAc
       if (newline >= MAX_LINE_CHARS) {
         const segment = pending.slice(0, MAX_LINE_CHARS);
         pending = pending.slice(MAX_LINE_CHARS);
-        callback?.(segment);
+        callback?.(segment, true);
         continue;
       }
       let line = pending.slice(0, newline);
@@ -453,6 +453,10 @@ export class CrossPlatformProcessRunner implements IProcessRunner {
     }
     child.stdout?.on('data', consumeStdout);
     child.stderr?.on('data', consumeStderr);
+    child.stdin?.on('error', () => {
+      // A child may close stdin while the prompt is still flushing. This is
+      // attempt-local failure and must not become an uncaught host exception.
+    });
     for (const chunk of bufferedStdout) consumeStdout(chunk);
     for (const chunk of cached?.stderr ?? []) consumeStderr(chunk);
 
@@ -509,9 +513,9 @@ export class CrossPlatformProcessRunner implements IProcessRunner {
 
     const graceMs = Number.isFinite(spec.killGraceMs) && (spec.killGraceMs ?? 0) >= 0 ? spec.killGraceMs ?? 3_000 : 3_000;
     const stop = (reason?: string): Promise<void> => {
+      if (stopPromise) return stopPromise;
       if (reason === 'timeout') timedOut = true;
       else stoppedByCaller = true;
-      if (stopPromise) return stopPromise;
       stopPromise = (async () => {
         if (state.cleanupStrategy === 'posix-pgid') {
           const descendants = await processDescendants(state.pid);

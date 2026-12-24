@@ -102,7 +102,12 @@ function assertNoForbiddenFields(
 
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
     const lowerKey = key.toLowerCase();
-    if (FORBIDDEN_SECRET_KEYS.has(lowerKey)) {
+    // Channel names are user-defined map keys. They are already validated by
+    // ChannelKeySchema, so a channel named `code` or `token` must not be
+    // mistaken for a secret field. The channel rule object is still checked
+    // recursively below.
+    const isDynamicChannelKey = path.at(-1) === 'channels';
+    if (!isDynamicChannelKey && FORBIDDEN_SECRET_KEYS.has(lowerKey)) {
       throw createSadockError(
         'INTERNAL_ERROR',
         `Refusing to emit forbidden field "${key}" in ${toolName} structuredContent.`,

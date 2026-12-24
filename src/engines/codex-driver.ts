@@ -173,6 +173,7 @@ interface CodexTurnSnapshot {
   readonly finalAnswer?: string;
   readonly usage?: TokenUsageSummary;
   readonly engineCode?: string;
+  readonly protocolTruncated: boolean;
 }
 
 function messageOf(error: unknown): string {
@@ -668,6 +669,7 @@ class CodexTurnParser {
   private readonly toolIds = new Set<string>();
   private readonly anonPending = new Map<string, number>();
   private mismatchNotified = false;
+  private protocolTruncated = false;
 
   constructor(private readonly opts: {
     readonly cwd: string;
@@ -681,7 +683,8 @@ class CodexTurnParser {
     readonly onGenuineProgress?: (() => void) | undefined;
   }) {}
 
-  push(line: string): void {
+  push(line: string, truncated = false): void {
+    if (truncated) this.protocolTruncated = true;
     const trimmed = line.trim();
     if (!trimmed) return;
     let parsed: unknown;
@@ -711,6 +714,7 @@ class CodexTurnParser {
       ...(this.finalAnswer !== undefined ? { finalAnswer: this.finalAnswer } : {}),
       ...(this.usage !== undefined ? { usage: this.usage } : {}),
       ...(this.engineCode !== undefined ? { engineCode: this.engineCode } : {}),
+      protocolTruncated: this.protocolTruncated,
     };
   }
 
@@ -1141,7 +1145,7 @@ export class CodexExecDriver implements IEngineDriver {
       }
       if (phase === 'capacity-overload') {
         const zeroSideEffects =
-          snap.toolCallCount === 0 && snap.modifiedFiles.length === 0 && !snap.finalAnswer?.trim();
+          !snap.protocolTruncated && snap.toolCallCount === 0 && snap.modifiedFiles.length === 0 && !snap.finalAnswer?.trim();
         const evidence: SideEffectEvidence = zeroSideEffects
           ? { kind: 'rejected_before_turn', tool_call_count: 0, stream_complete: false }
           : sideEffect(snap.turnStarted, snap.streamComplete, snap.toolCallCount);
@@ -1193,9 +1197,9 @@ export class CodexExecDriver implements IEngineDriver {
         ...(plan.stdinText !== undefined ? { stdinText: plan.stdinText } : {}),
         ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
         killGraceMs: 2_000,
-        onStdoutLine: (line) => {
+        onStdoutLine: (line, truncated) => {
           if (settled) return;
-          parser.push(line);
+          parser.push(line, truncated);
           this.observe(ctx, 'stdout', line);
           if (phase === 'running' && !CAPACITY_RECONNECT_RE.test(line)) armIdle();
         },

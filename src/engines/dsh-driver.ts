@@ -81,8 +81,8 @@ export class DshHeadlessDriver implements IEngineDriver {
     const state = createDshStreamState();
     if (isCrossPlatformAbsolutePath(ctx.cwd)) state.cwd = ctx.cwd;
     const patchPath = await this.writeAttemptPatch(binary, ctx);
-    const onLine = (stream: 'stdout' | 'stderr', line: string): void => {
-      parseDshJsonLine(state, line);
+    const onLine = (stream: 'stdout' | 'stderr', line: string, truncated?: boolean): void => {
+      parseDshJsonLine(state, line, truncated);
       if (!ctx.onLog) return;
       try { ctx.onLog({ ts: new Date().toISOString(), stream, text: line }); } catch { /* Logging cannot change attempt results. */ }
     };
@@ -91,7 +91,8 @@ export class DshHeadlessDriver implements IEngineDriver {
       handle = await this.processRunner.spawn({
         command: binary, args: buildDshHeadlessArgs(ctx, patchPath), cwd: ctx.cwd, env: { ...ctx.env },
         stdinText: ctx.prompt, logPaths: ctx.logPaths, timeoutMs: ctx.timeoutMs,
-        onStdoutLine: (line) => onLine('stdout', line), onStderrLine: (line) => onLine('stderr', line),
+        onStdoutLine: (line, truncated) => onLine('stdout', line, truncated),
+        onStderrLine: (line, truncated) => onLine('stderr', line, truncated),
       });
     } catch (err) {
       await removeFile(patchPath);
@@ -120,7 +121,11 @@ export class DshHeadlessDriver implements IEngineDriver {
       const raw = [state.error_text, exit.stderrTail].filter(Boolean).join('\n') || exit.stdoutTail;
       const normalizeFile = (p: string): string => normalizeModifiedPath(p, state.cwd) ?? p;
       const modified = [...new Set([...state.modified_files, ...(verified ? archive?.modified_files ?? [] : [])].map(normalizeFile))];
-      const evidence: SideEffectEvidence = archive !== undefined && !verified
+      const liveEvidenceExceedsArchive =
+        state.tool_call_count > (archive?.tool_call_count ?? 0) || state.modified_files.length > 0;
+      const evidence: SideEffectEvidence = state.protocol_truncated || liveEvidenceExceedsArchive
+        ? { kind: 'none', tool_call_count: Math.max(state.tool_call_count, archive?.tool_call_count ?? 0), stream_complete: false }
+        : archive !== undefined && !verified
         ? { kind: 'none', tool_call_count: Math.max(state.tool_call_count, archive.tool_call_count), stream_complete: false }
         : archive !== undefined && verified
           ? archive.side_effect_evidence

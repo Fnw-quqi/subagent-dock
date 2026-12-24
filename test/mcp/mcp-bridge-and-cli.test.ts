@@ -14,7 +14,7 @@ import { HttpDaemonClient } from '../../src/daemon/client.js';
 import type { CliDaemonBindings, RunningDaemonServerHandle } from '../../src/daemon/contracts.js';
 import { startSadockDaemon } from '../../src/daemon/server.js';
 import { createSadockMcpServer } from '../../src/mcp/index.js';
-import { formatListModelsResult } from '../../src/mcp/formatters.js';
+import { assertSafeStructuredContent, formatListModelsResult } from '../../src/mcp/formatters.js';
 import { AppThreadDetailOutputSchema } from '../../src/shared/schemas/app-tools.js';
 import { resolveHomePaths, YamlConfigStore } from '../../src/storage/index.js';
 import {
@@ -36,6 +36,15 @@ const RESOURCE = 'ui://subagent-dock/dashboard.html';
 const MIME = 'text/html;profile=mcp-app';
 const HTML = '<!doctype html><html><body>Test dashboard</body></html>';
 const MODELS = { dsh: 'fake-dsh', codex: 'fake-codex' };
+
+it('allows validated dynamic channel names that match secret-looking keys', () => {
+  assertSafeStructuredContent('app_get_config', {
+    config: { channels: { code: { max_concurrent: 2 }, token: { breaker_threshold: 3 } } },
+  });
+  assert.throws(() => assertSafeStructuredContent('app_get_config', {
+    config: { channels: { code: { token: 'must-not-leak' } } },
+  }), /forbidden field/);
+});
 
 interface DriverScript {
   readonly finalAnswer?: string;

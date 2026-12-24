@@ -9,6 +9,7 @@ import {
   type AppConfigView,
   type AppJobActionType,
   type AppSnapshot,
+  type AppThreadDetailResponse,
   type DashboardLayoutMode,
   type DashboardState,
   type DashboardTab,
@@ -26,6 +27,7 @@ import {
   type SettingsConflictState,
   type SettingsSubTab,
   type ThemePreference,
+  type ThreadTurnView,
   type UiBeamPalette,
   type UiLanguage,
   type UiPreferences,
@@ -355,8 +357,9 @@ export class DashboardStore implements IDashboardStore {
       this.schedulePolling();
     } else if (event.type === 'snapshot') {
       // Initial SSE snapshot carries all jobs (since_version: undefined on server).
+      const previous = this.state.snapshot;
       this.acceptSnapshot(event.snapshot, false);
-      this.refreshSelectedThreadDetailIfActive();
+      this.refreshSelectedThreadDetailIfActive(previous);
     } else if (event.type === 'state_change') {
       void this.requestSnapshotRefresh(false);
       if (event.reason === 'toolresult' && event.job_id && event.job_id !== this.state.inspector.jobId) {
@@ -468,7 +471,7 @@ export class DashboardStore implements IDashboardStore {
     try {
       const snapshot = await this.transport.fetchSnapshot(since);
       this.acceptSnapshot(snapshot, isIncremental);
-      if (this.state.inspector.jobId && !isJobInTerminalSnapshot(this.state.snapshot, this.state.inspector.jobId)) {
+      if (this.shouldRefreshSelectedThreadDetail(currentSnapshot, this.state.snapshot)) {
         void this.loadInspectorLogs(false);
         void this.loadThreadDetail();
       }
@@ -599,9 +602,27 @@ export class DashboardStore implements IDashboardStore {
       },
     });
     try {
-      const data = await fetchThreadDetail.call(this.transport, { job_id: jobId });
-      if (requestId !== this.threadDetailRequest || this.state.inspector.jobId !== jobId) return;
-      this.update({ threadDetail: { jobId, data, loading: false, error: null } });
+      let offset = 0;
+      let merged: AppThreadDetailResponse | null = null;
+      for (let page = 0; page < 64; page += 1) {
+        const data = await fetchThreadDetail.call(this.transport, {
+          job_id: jobId,
+          ...(offset > 0 ? { turn_offset: offset } : {}),
+        });
+        if (requestId !== this.threadDetailRequest || this.state.inspector.jobId !== jobId) return;
+        const turns: ThreadTurnView[] = merged === null
+          ? [...data.turns]
+          : [...merged.turns, ...data.turns].filter((turn, index, all) =>
+            all.findIndex((candidate) => candidate.turn_index === turn.turn_index) === index,
+          );
+        merged = { ...data, turns: turns.sort((a, b) => a.turn_index - b.turn_index) };
+        if (!data.has_more_turns) break;
+        const nextOffset = data.turn_offset + data.turns.length;
+        if (nextOffset <= offset) break;
+        offset = nextOffset;
+      }
+      if (merged === null) throw new Error('Thread detail response was empty');
+      this.update({ threadDetail: { jobId, data: { ...merged, has_more_turns: false }, loading: false, error: null } });
     } catch (error) {
       if (requestId !== this.threadDetailRequest || this.state.inspector.jobId !== jobId) return;
       this.update({ threadDetail: { jobId, data: null, loading: false, error: errorMessage(error) } });
@@ -613,10 +634,19 @@ export class DashboardStore implements IDashboardStore {
     await this.loadThreadDetail();
   }
 
-  private refreshSelectedThreadDetailIfActive(): void {
-    const jobId = this.state.inspector.jobId;
-    if (!jobId || isJobInTerminalSnapshot(this.state.snapshot, jobId)) return;
+  private refreshSelectedThreadDetailIfActive(previous: AppSnapshot | null = null): void {
+    if (!this.shouldRefreshSelectedThreadDetail(previous, this.state.snapshot)) return;
     void this.loadThreadDetail();
+  }
+
+  private shouldRefreshSelectedThreadDetail(previous: AppSnapshot | null, next: AppSnapshot | null): boolean {
+    const jobId = this.state.inspector.jobId;
+    if (!jobId || !next) return false;
+    const nextJob = next.jobs.find((job) => job.job_id === jobId);
+    if (!nextJob) return false;
+    if (!isJobInTerminalSnapshot(next, jobId)) return true;
+    const previousJob = previous?.jobs.find((job) => job.job_id === jobId);
+    return previousJob !== undefined && previousJob.status !== nextJob.status;
   }
 
   private async loadInspectorLogs(replace: boolean): Promise<void> {

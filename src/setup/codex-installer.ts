@@ -169,8 +169,11 @@ export function createCodexInstaller(): HostSetupInstaller {
     host: 'codex',
     async planInstall(paths, options) {
       const skill = join(paths.codexHomeDir, 'skills', 'subagent-dock', 'SKILL.md');
+      if (options?.syncOnly === true) {
+        return [await planSkillCopy('codex', paths.skillSourcePath, skill, paths.version)];
+      }
       return Promise.all([
-        planConfig(paths, options?.syncOnly === true ? 'sync' : 'install'),
+        planConfig(paths, 'install'),
         planSkillCopy('codex', paths.skillSourcePath, skill, paths.version),
       ]);
     },

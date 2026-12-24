@@ -36,8 +36,8 @@ export interface ManagedProcessSpec {
   readonly env?: Readonly<Record<string, string>> | undefined;
   readonly stdinText?: string | undefined;
   readonly logPaths?: AttemptLogPaths | undefined;
-  readonly onStdoutLine?: ((line: string) => void) | undefined;
-  readonly onStderrLine?: ((line: string) => void) | undefined;
+  readonly onStdoutLine?: ((line: string, truncated?: boolean) => void) | undefined;
+  readonly onStderrLine?: ((line: string, truncated?: boolean) => void) | undefined;
   readonly timeoutMs?: number | undefined;
   readonly killGraceMs?: number | undefined;
 }
