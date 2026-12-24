@@ -233,7 +233,7 @@ export const BridgeTrustContextSchema = z.object({
 
 export const InternalDispatchTaskInputSchema = PublicDispatchTaskInputSchema.extend({
   engine: InternalEngineKindSchema,
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 
 export const InternalTasksSchema = z.array(InternalDispatchTaskInputSchema)

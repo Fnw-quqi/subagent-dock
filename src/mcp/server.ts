@@ -91,27 +91,31 @@ export interface RunSadockMcpStdioOptions extends CreateSadockMcpServerOptions {
 }
 
 /**
- * Strips top-level ZodEffects wrappers (`refine` / `superRefine` / `transform`)
+ * Strips top-level ZodEffects wrappers from Zod 3 and input pipes from Zod 4
  * before handing a schema to MCP SDK's `registerTool` / `registerAppTool`.
- *
- * MCP SDK 1.32.2 checks `schema.shape !== undefined` when serializing Zod v3
- * schemas for `tools/list`, which drops all `properties` on top-level
- * `ZodEffects` schemas (`sadock_detail`, `app_job_action`). Tool handlers still
- * parse inputs and outputs with the original full schemas.
+ * Tool handlers still parse inputs and outputs with the original full schemas.
  */
 export function unwrapZodEffects(schema: z.ZodTypeAny): z.ZodTypeAny {
   let current: z.ZodTypeAny = schema;
-  while (
-    typeof current === 'object' &&
-    current !== null &&
-    '_def' in current &&
-    (current._def as { typeName?: string; schema?: z.ZodTypeAny } | undefined)?.typeName ===
-      'ZodEffects' &&
-    (current._def as { schema?: z.ZodTypeAny }).schema !== undefined
-  ) {
-    current = (current._def as { schema: z.ZodTypeAny }).schema;
+  for (;;) {
+    const definition = (current as unknown as { _def?: Record<string, unknown> })._def;
+    if (definition?.typeName === 'ZodEffects' && isZodType(definition.schema)) {
+      current = definition.schema;
+      continue;
+    }
+    // Zod 4 represents transforms as pipes. MCP JSON Schema describes the
+    // input object, so expose the pipe input when it has a regular shape.
+    if (definition?.type === 'pipe' && isZodType(definition.in)) {
+      current = definition.in;
+      continue;
+    }
+    break;
   }
   return current;
+}
+
+function isZodType(value: unknown): value is z.ZodTypeAny {
+  return typeof value === 'object' && value !== null && ('_def' in value || '_zod' in value);
 }
 
 function asExtAppsSchema(schema: z.ZodTypeAny): ExtAppsSchemaInput {

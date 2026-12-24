@@ -296,7 +296,9 @@ describe('MCP bridge over linked transports and a loopback daemon', () => {
       assert.match(message, /Invalid arguments for tool sadock_dispatch/);
       assert.match(
         message,
-        invalid === 'mock engine' ? /received 'mock'/ : /Unrecognized key.*trust/,
+        invalid === 'mock engine'
+          ? /received 'mock'|expected one of "dsh"\|"codex"/
+          : /Unrecognized key.*trust/,
       );
       // The MCP SDK maps malformed tool input to JSON-RPC Invalid params (-32602).
       // The daemon route must still reject the same malformed request with Sadock's

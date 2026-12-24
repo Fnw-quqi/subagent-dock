@@ -206,7 +206,7 @@ export const JobRecordSchema = z.object({
   completion_manifest: CompletionManifestSpecSchema.optional(),
   fallback_policy: FallbackPolicySchema.optional(),
   fallback_from_model: NonEmptyStringSchema.optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 
 export const BatchRecordSchema = z.object({

@@ -50,6 +50,24 @@ export const ChannelRuleSchema = z.object({
   fallback_models: z.array(NonEmptyStringSchema).optional(),
 }).strict();
 
+const ChannelRulesSchema = z.preprocess((raw, ctx) => {
+  // Check the raw object before Zod 4 materializes a record. Assigning a
+  // `__proto__` key to a normal object can otherwise mutate its prototype and
+  // make the forbidden key disappear before the record validator sees it.
+  if (typeof raw === 'object' && raw !== null) {
+    for (const key of Object.keys(raw)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: 'Reserved property name is not allowed as channel key',
+        });
+      }
+    }
+  }
+  return raw;
+}, z.record(ChannelKeySchema, ChannelRuleSchema));
+
 export const ModelAllowlistEntrySchema = z.object({
   engine: EngineKindSchema,
   provider: NonEmptyStringSchema.optional(),
@@ -88,7 +106,7 @@ export const UiSafeConfigSchema = z.object({
     max_track_a_rounds: NonNegativeIntSchema,
     max_track_b_retries: NonNegativeIntSchema,
   }).strict(),
-  channels: z.record(ChannelKeySchema, ChannelRuleSchema),
+  channels: ChannelRulesSchema,
   allowlist: z.array(ModelAllowlistEntrySchema),
   ui: UiPreferencesSchema.optional(),
 }).strict();
