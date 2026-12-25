@@ -23,7 +23,7 @@ import { runCliAsync, VERSION } from '../src/cli.js';
 import { createDefaultEngineDrivers } from '../src/engines/index.js';
 import { patchCodexConfigToml, runSadockSetup, unpatchCodexConfigToml } from '../src/setup/index.js';
 
-const RELEASE_VERSION = '0.1.0';
+const RELEASE_VERSION = '0.1.1';
 const CLAW = '@enderfga/claw-orchestrator';
 const COMMANDS = ['mcp', 'ui', 'setup', 'uninstall', 'config'] as const;
 const tempRoots: string[] = [];
@@ -90,7 +90,7 @@ async function captureAsync(
   return { code, out: out.join('\n'), err: err.join('\n') };
 }
 
-describe('v0.1.0 PRD §7 Gates 1–7 release audit', () => {
+describe('v0.1.1 PRD §7 Gates 1–7 release audit', () => {
   it('keeps the CLI, package manifest, and lockfile versions aligned without claw-orchestrator', () => {
     assert.equal(VERSION, RELEASE_VERSION);
 

@@ -3,6 +3,7 @@
  * Sandbox, approval, `--json`, and model overrides are always placed before `resume`.
  */
 import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { parse as parseToml } from 'smol-toml';
@@ -18,6 +19,7 @@ import type {
 import type { EngineProbeInfo, ReadonlyTier, SideEffectEvidence, TokenUsageSummary } from '../shared/types.js';
 import type {
   DiscoveredBinaryInfo,
+  EngineProbeOptions,
   IBinaryDiscovery,
   IProcessRunner,
   ManagedProcessExit,
@@ -33,6 +35,7 @@ export const DEFAULT_CODEX_CAPACITY_RECONNECT_LIMIT = 2;
 export const DEFAULT_CODEX_CAPACITY_STALL_MS = 60_000;
 
 export interface CodexExecDriverDeps {
+  readonly platform?: NodeJS.Platform;
   readonly binaryDiscovery: IBinaryDiscovery;
   readonly processRunner: IProcessRunner;
   readonly conformanceProber?: CodexSandboxConformanceProber | undefined;
@@ -484,48 +487,65 @@ function codexModelDescriptor(
   };
 }
 
-function catalogError(prefix: string, error: unknown): string {
-  return `${prefix}: ${messageOf(error)}`;
-}
-
-function parseCodexModelCatalog(
-  cacheText: string | undefined,
-  configText: string | undefined,
+async function parseCodexModelCatalog(
+  home: string | undefined,
   readonlyTier: ReadonlyTier,
-  errors: readonly string[] = [],
-): CodexModelCatalog {
-  const summaries = [...errors];
+): Promise<CodexModelCatalog> {
+  const summaries: string[] = [];
   const entries = new Map<string, { descriptor: DiscoveredModelDescriptor; visibility: string | undefined }>();
-  let defaultModel: string | undefined;
+  if (!home) return { models: [], non_allowlisted_summary: [], non_allowlisted_models: [] };
 
+  const readSource = async (path: string, label: string, optional: boolean): Promise<string | undefined> => {
+    try {
+      return (await readFile(path, 'utf8')).replace(/^\uFEFF/, '');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!optional || code !== 'ENOENT') summaries.push(label + ' read error: ' + (code ?? 'unreadable'));
+      return undefined;
+    }
+  };
+  const [configText, cacheText] = await Promise.all([
+    readSource(join(home, 'config.toml'), 'config.toml', true),
+    readSource(join(home, 'models_cache.json'), 'models_cache.json', true),
+  ]);
+  let config: Record<string, unknown> | undefined;
   if (configText !== undefined) {
     try {
-      const config = asRecord(parseToml(configText));
-      defaultModel = nonEmptyModelText(config?.model);
-    } catch (error) {
-      summaries.push(catalogError('config.toml parse error', error));
+      config = asRecord(parseToml(configText));
+    } catch {
+      summaries.push('config.toml parse error');
     }
   }
-
-  if (cacheText !== undefined) {
+  const defaultModel = nonEmptyModelText(config?.model);
+  const catalogPath = nonEmptyModelText(config?.model_catalog_json);
+  const merge = (text: string | undefined, source: 'models_cache.json' | 'model_catalog_json'): void => {
+    if (text === undefined) return;
     try {
-      const root = asRecord(JSON.parse(cacheText));
-      const models = root?.models;
-      if (Array.isArray(models)) {
-        for (const item of models) {
-          const model = asRecord(item);
-          const slug = nonEmptyModelText(model?.slug);
-          if (!model || !slug || entries.has(slug)) continue;
-          const visibility = nonEmptyModelText(model.visibility)?.toLowerCase();
-          entries.set(slug, { descriptor: codexModelDescriptor(model, slug, readonlyTier), visibility });
-        }
-      } else {
-        summaries.push('models_cache.json does not contain a models array');
+      const models = asRecord(JSON.parse(text))?.models;
+      if (!Array.isArray(models)) {
+        summaries.push(source + ' does not contain a models array');
+        return;
       }
-    } catch (error) {
-      summaries.push(catalogError('models_cache.json parse error', error));
+      for (const item of models) {
+        const model = asRecord(item);
+        const slug = nonEmptyModelText(model?.slug);
+        if (!model || !slug || entries.has(slug)) continue;
+        const visibility = nonEmptyModelText(model.visibility)?.toLowerCase() ??
+          (source === 'model_catalog_json' && model.visibility === undefined ? 'list' : undefined);
+        entries.set(slug, { descriptor: codexModelDescriptor(model, slug, readonlyTier), visibility });
+      }
+    } catch {
+      summaries.push(source + ' parse error');
     }
+  };
+  // 先收录显式目录，缓存只补缺，避免过期的可见性与推理强度覆盖配置。
+  if (catalogPath) {
+    const path = /^~[\\/]/.test(catalogPath) ? join(homedir(), catalogPath.slice(2)) : resolve(home, catalogPath);
+    merge(await readSource(path, 'model_catalog_json', false), 'model_catalog_json');
+  } else if (config?.model_catalog_json !== undefined) {
+    summaries.push('model_catalog_json must be a non-empty path');
   }
+  merge(cacheText, 'models_cache.json');
 
   if (defaultModel && !entries.has(defaultModel)) {
     entries.set(defaultModel, {
@@ -538,7 +558,7 @@ function parseCodexModelCatalog(
   const nonAllowlisted: DiscoveredModelDescriptor[] = [];
   for (const [slug, entry] of entries) {
     const hidden = entry.visibility === 'hide';
-    if (entry.visibility === 'list' || slug === defaultModel) models.push(entry.descriptor);
+    if (!hidden && (entry.visibility === 'list' || slug === defaultModel)) models.push(entry.descriptor);
     if (hidden) {
       nonAllowlisted.push(entry.descriptor);
       summaries.push(`${entry.descriptor.channel}: not allowlisted`);
@@ -927,7 +947,7 @@ export class CodexExecDriver implements IEngineDriver {
     this.codexHomeDir = home ? home : undefined;
   }
 
-  async probe(options?: { forceRefresh?: boolean; binOverride?: string | undefined }): Promise<EngineProbeInfo> {
+  async probe(options?: EngineProbeOptions): Promise<EngineProbeInfo> {
     let discovered: DiscoveredBinaryInfo;
     try {
       discovered = await this.deps.binaryDiscovery.discover('codex', options);
@@ -943,23 +963,29 @@ export class CodexExecDriver implements IEngineDriver {
     if (!discovered.available || !discovered.resolved_bin) {
       return this.toProbe(discovered, 3, discovered.error ?? 'Codex binary is unavailable.');
     }
-    // Normal discovery and list-model refreshes are cache-only. A real two-round probe is
-    // deliberately opt-in and force-refresh-only so `sadock_list_models(force_refresh=true)`
-    // never spends a Codex turn just to enumerate local metadata.
-    const executeConformance = this.runConformanceOnProbe && options?.forceRefresh === true;
+    // 显式复检绕过缓存，旧版 CLI 的构造选项仍要求同时传入 forceRefresh。
+    const executeConformance = options?.verifySandbox ?? (this.runConformanceOnProbe && options?.forceRefresh === true);
     try {
       const result = await this.getProber().probe({
         resolvedBin: discovered.resolved_bin,
         ...(discovered.version !== undefined ? { version: discovered.version } : {}),
         ...(discovered.binary_mtime_ms !== undefined ? { binaryMtimeMs: discovered.binary_mtime_ms } : {}),
-        ...(executeConformance ? { forceRefresh: true } : {}),
+        ...(executeConformance ? { forceRefresh: true, model: options?.codexModel } : {}),
         cacheOnly: !executeConformance,
       });
       const tier = executeConformance || result.cached ? result.readonlyTier : discovered.readonly_tier;
       const warning = executeConformance || result.cached ? result.warning ?? discovered.error : discovered.error;
-      return this.toProbe(discovered, tier, warning);
+      return {
+        ...this.toProbe(discovered, tier, warning),
+        sandbox_verified: (executeConformance || result.cached) && result.readonlyTier === 1,
+        sandbox_cached: result.cached,
+        sandbox_probed_at: result.probedAt,
+        sandbox_probe_model: result.probeModel,
+        sandbox_warning: result.warning,
+      };
     } catch (error) {
-      return this.toProbe(discovered, 3, `Codex sandbox conformance probe failed: ${messageOf(error)}`);
+      const warning = 'Codex sandbox conformance probe failed: ' + messageOf(error);
+      return { ...this.toProbe(discovered, 3, warning), sandbox_cached: false, sandbox_verified: false, sandbox_warning: warning };
     }
   }
 
@@ -988,23 +1014,7 @@ export class CodexExecDriver implements IEngineDriver {
       } catch {
         // Model metadata remains useful when the optional local probe cache is unreadable.
       }
-      if (!this.codexHomeDir) {
-        return parseCodexModelCatalog(undefined, undefined, readonlyTier);
-      }
-      const errors: string[] = [];
-      let cacheText: string | undefined;
-      let configText: string | undefined;
-      try {
-        cacheText = await readFile(join(this.codexHomeDir, 'models_cache.json'), 'utf8');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') errors.push(catalogError('models_cache.json read error', error));
-      }
-      try {
-        configText = await readFile(join(this.codexHomeDir, 'config.toml'), 'utf8');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') errors.push(catalogError('config.toml read error', error));
-      }
-      return parseCodexModelCatalog(cacheText, configText, readonlyTier, errors);
+      return await parseCodexModelCatalog(this.codexHomeDir, readonlyTier);
     } catch (error) {
       return { models: [], non_allowlisted_summary: [messageOf(error)], non_allowlisted_models: [] } as CodexModelCatalog;
     }
@@ -1022,9 +1032,10 @@ export class CodexExecDriver implements IEngineDriver {
     }
     const binaryPath = discovered.resolved_bin;
     const disabledMcpServers = await readCodexMcpServerNames(this.codexHomeDir);
+    const platform = this.deps.platform ?? process.platform;
     const plan = buildCodexExecArgs(ctx, {
       binaryPath,
-      platform: process.platform,
+      platform,
       isolateConfig: true,
       disabledMcpServers,
     });
@@ -1034,6 +1045,10 @@ export class CodexExecDriver implements IEngineDriver {
     let proc: ManagedProcessHandle | undefined;
     let pendingStop: string | undefined;
     let stderrTail = '';
+    const checkAccess = platform === 'win32' && ctx.permissionMode === 'read-only';
+    const denied = /Access (?:to the path [^\r\n]*? )?(?:is )?denied|UnauthorizedAccessException|\bEACCES\b/i;
+    let sawAccessDenied = false;
+    const accessHint = 'Retry the read-only task in a local directory outside cloud sync folders and reparse points.';
     let idle: ReturnType<typeof setTimeout> | undefined;
     let capacityStallTimer: ReturnType<typeof setTimeout> | undefined;
     let capacityAbortMessage: string | undefined;
@@ -1060,7 +1075,11 @@ export class CodexExecDriver implements IEngineDriver {
       if (settled) return;
       settled = true;
       clearTimers();
-      resolveResult(outcome);
+      if (!outcome.ok && checkAccess && (sawAccessDenied || denied.test(outcome.error_message ?? ''))) {
+        resolveResult({ ...outcome, error_message: [outcome.error_message, accessHint].filter(Boolean).join(' ') });
+      } else {
+        resolveResult(outcome);
+      }
     };
     const triggerCapacityOverloadAbort = (reasonMessage: string): void => {
       if (phase !== 'running') return;
@@ -1137,6 +1156,7 @@ export class CodexExecDriver implements IEngineDriver {
       }, timeout);
     };
     const onExit = (exit: ManagedProcessExit): void => {
+      if (checkAccess) sawAccessDenied ||= denied.test(exit.stdoutTail) || denied.test(exit.stderrTail);
       clearTimers();
       const snap = parser.snapshot();
       if (phase === 'mismatch' || snap.sessionMismatch) {
@@ -1199,12 +1219,14 @@ export class CodexExecDriver implements IEngineDriver {
         killGraceMs: 2_000,
         onStdoutLine: (line, truncated) => {
           if (settled) return;
+          if (checkAccess) sawAccessDenied ||= denied.test(line);
           parser.push(line, truncated);
           this.observe(ctx, 'stdout', line);
           if (phase === 'running' && !CAPACITY_RECONNECT_RE.test(line)) armIdle();
         },
         onStderrLine: (line) => {
           if (settled) return;
+          if (checkAccess) sawAccessDenied ||= denied.test(line);
           stderrTail = `${stderrTail}${line}\n`.slice(-16_384);
           this.observe(ctx, 'stderr', line);
           if (phase === 'running') armIdle();
@@ -1267,7 +1289,7 @@ export class CodexExecDriver implements IEngineDriver {
 
   private getProber(): CodexSandboxConformanceProber {
     if (this.deps.conformanceProber) return this.deps.conformanceProber;
-    this.ownedProber ??= new CodexSandboxConformanceProber({ processRunner: this.deps.processRunner });
+    this.ownedProber ??= new CodexSandboxConformanceProber({ processRunner: this.deps.processRunner, codexHomeDir: this.codexHomeDir });
     return this.ownedProber;
   }
 

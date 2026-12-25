@@ -365,6 +365,19 @@ const labels = {
   'channels.matrixSection': ['通道并发窗口与熔断矩阵', 'Channel Concurrency & Circuit-Breaker Matrix'],
   'channels.utilization': ['并发占用 {active} / {max}', '{active} / {max} active'],
   'channels.emptyActive': ['当前尚未记录到活跃通道流量，派发任务或添加自定义通道规则后将在此展示。', 'No channel traffic recorded yet. Dispatch a batch or define channel rules to monitor them here.'],
+  'channels.sandboxTitle': ['沙箱一致性认证', 'Sandbox conformance'],
+  'channels.sandbox.verified': ['已认证 · Tier 1', 'Verified · Tier 1'],
+  'channels.sandbox.verifiedCached': ['已认证 · Tier 1（缓存）', 'Verified · Tier 1 (cached)'],
+  'channels.sandbox.unverified': ['未核验', 'Unverified'],
+  'channels.sandbox.degraded': ['已降级 · Tier 3', 'Degraded · Tier 3'],
+  'channels.sandboxProbedAt': ['最近核验', 'Last probed'],
+  'channels.sandboxProbeModel': ['探针模型', 'Probe model'],
+  'channels.sandboxVerifyBtn': ['一键复检沙箱', 'Verify sandbox'],
+  'channels.sandboxVerifying': ['正在实测沙箱…', 'Verifying sandbox…'],
+  'channels.sandboxVerifyingHint': ['正在后台执行双轮只读沙箱实测（约 30–240 秒），期间可自由操作其他页面。', 'Running dual-round read-only sandbox probe in the background (30–240s); other views remain interactive.'],
+  'channels.sandboxTempModelLabel': ['临时探针模型（可选）', 'Temporary probe model (optional)'],
+  'channels.sandboxTempModelPlaceholder': ['临时探针模型（留空走默认，如 fast-model）', 'Temp probe model (optional, e.g. fast-model)'],
+  'channels.sandboxTempModelUsingSaved': ['临时覆盖（默认沿用 {model}）', 'Override model (default: {model})'],
 
   'action.cancel': ['取消任务', 'Cancel'],
   'action.cancel_all': ['取消全部任务', 'Cancel all jobs'],
@@ -386,6 +399,8 @@ const labels = {
   'action.done.retry': ['已将任务重新加入调度队列。', 'Job re-queued for execution.'],
   'action.done.reset_breaker': ['通道熔断器已手动重置为正常状态。', 'Channel circuit breaker reset to closed.'],
   'action.done.attach_context': ['已塞回左侧聊天框。', 'Attached to the left chat context.'],
+  'action.done.verify_sandbox_passed': ['Codex 只读沙箱实测通过（已认证 Tier 1）。', 'Codex read-only sandbox verified (Tier 1).'],
+  'error.verify_sandbox_degraded': ['Codex 沙箱复检未通过，已降级为 Tier 3。', 'Codex sandbox verification failed; downgraded to Tier 3.'],
   'error.attach_context_unavailable': ['当前宿主不支持接收上下文，或内容为空。', 'The host cannot receive context, or the content is empty.'],
   'error.attach_context_failed': ['塞回左侧聊天框失败，请稍后重试。', 'Could not attach to the left chat context. Try again.'],
 
@@ -419,6 +434,9 @@ const labels = {
   'settings.defaultMode': ['默认执行模式', 'Default execution mode'],
   'settings.modeExec': ['单次子进程（exec）', 'One-shot subprocess (exec)'],
   'settings.modeAppServer': ['常驻服务（app-server）', 'Persistent server (app-server)'],
+  'settings.codexProbeModel': ['沙箱探针模型（probe_model）', 'Sandbox probe model (probe_model)'],
+  'settings.codexProbeModelDesc': ['Codex 沙箱一致性探测使用的可选轻量模型；留空则沿用 Codex 默认模型，建议填写轻量模型以避免满载超时。', 'Optional lightweight model for Codex sandbox conformance probes. Leave blank to use the Codex default; a fast model helps prevent overload timeouts.'],
+  'settings.codexProbeModelPlaceholder': ['留空沿用默认（如 fast-model）', 'Leave blank for default (e.g. fast-model)'],
   'settings.autoResume': ['透明自动续跑与重试', 'Transparent auto-resume & retry'],
   'settings.enabled': ['已启用', 'Enabled'],
   'settings.maxTrackARounds': ['A 路有进展续跑轮数上限', 'Max Track A auto-resume rounds'],
@@ -568,6 +586,7 @@ const KNOWN_RUNTIME_MESSAGE_KEYS: Readonly<Record<string, keyof typeof labels>> 
   'Missing tool result': 'error.EMPTY_RESPONSE',
   'Missing ticket': 'error.EMPTY_RESPONSE',
   'Connection changed': 'error.CANCELLED',
+  'Sandbox verification request timed out': 'error.JOB_TIMEOUT',
 };
 
 export function t(

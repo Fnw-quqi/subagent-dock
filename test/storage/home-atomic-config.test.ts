@@ -55,6 +55,19 @@ describe('storage home, atomic files, locks, and config', () => {
     );
   });
 
+  it('clears the probe model on null and preserves sibling settings across reloads', async () => {
+    const root = await makeTempDir();
+    tempDirs.push(root);
+    const store = new YamlConfigStore(resolveHomePaths(root));
+    const initial = await store.load();
+    const saved = await store.saveUiPatch(initial.config_version, { codex: { probe_model: 'relay/model-a' } });
+    const updated = await store.saveUiPatch(saved.config.config_version, { codex: { default_mode: 'app-server' } });
+    assert.equal((await store.load()).codex.probe_model, 'relay/model-a');
+    await store.saveUiPatch(updated.config.config_version, { codex: { probe_model: null } });
+    assert.deepEqual((await store.load()).codex, { default_mode: 'app-server' });
+    assert.doesNotMatch(await readFile(store.configPath, 'utf8'), /probe_model/);
+  });
+
   it('writes secret files with 0o600 permissions', async () => {
     const root = await makeTempDir();
     tempDirs.push(root);

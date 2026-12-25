@@ -1,6 +1,6 @@
 {
   "name": "subagent-dock",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A resilient multi-engine subagent orchestrator for Antigravity, Codex, and DeepSeek Harness — 6 orthogonal MCP tools, server-side channel resilience, and a unified sidebar/web dashboard.",
   "type": "module",
   "license": "MIT",

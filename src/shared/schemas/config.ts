@@ -3,6 +3,7 @@ import { MAX_BREAKER_COOLDOWN_MS } from '../constants.js';
 import { createSadockError } from '../errors.js';
 import {
   AbsolutePathSchema,
+  CodexModelSlugSchema,
   EngineKindSchema,
   NonEmptyStringSchema,
   NonNegativeIntSchema,
@@ -100,6 +101,7 @@ export const UiSafeConfigSchema = z.object({
   }).strict(),
   codex: z.object({
     default_mode: CodexTransportModeSchema,
+    probe_model: CodexModelSlugSchema.optional(),
   }).strict(),
   auto_resume: z.object({
     enabled: z.boolean(),
@@ -120,7 +122,9 @@ export const UiSafeConfigPatchSchema = UiSafeConfigSchema.omit({ config_version:
   .partial()
   .extend({
     daemon: UiSafeConfigSchema.shape.daemon.partial().optional(),
-    codex: UiSafeConfigSchema.shape.codex.partial().optional(),
+    codex: UiSafeConfigSchema.shape.codex.partial().extend({
+      probe_model: CodexModelSlugSchema.nullable().optional(),
+    }).optional(),
     auto_resume: UiSafeConfigSchema.shape.auto_resume.partial().optional(),
     ui: UiPreferencesPatchSchema.optional(),
   })

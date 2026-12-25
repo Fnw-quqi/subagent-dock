@@ -8,6 +8,7 @@ import {
   type ActiveDashboardTab,
   type AppConfigView,
   type AppJobActionType,
+  type AppProbeEnginesRequest,
   type AppSnapshot,
   type AppThreadDetailResponse,
   type DashboardLayoutMode,
@@ -119,6 +120,29 @@ function normalizeAllowlistItem(item: UiSafeConfig['allowlist'][number]): UiSafe
   };
 }
 
+function normalizeProbeModel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeCodexPatch(
+  codex: UiSafeConfig['codex'] | undefined,
+  baseCodex?: UiSafeConfig['codex'] | undefined,
+): NonNullable<UiSafeConfigPatch['codex']> {
+  const nextModel = normalizeProbeModel(codex?.probe_model);
+  const baseModel = normalizeProbeModel(baseCodex?.probe_model);
+  // 留空保存时必须显式下发 probe_model: null 清除服务端持久化值，避免空字符串触犯 NonEmptyStringSchema。
+  return {
+    ...(codex?.default_mode !== undefined ? { default_mode: codex.default_mode } : {}),
+    ...(nextModel !== undefined
+      ? { probe_model: nextModel }
+      : baseModel !== undefined
+        ? { probe_model: null }
+        : {}),
+  };
+}
+
 function safePatch(config: UiSafeConfig, base?: UiSafeConfig): UiSafeConfigPatch {
   const full: UiSafeConfigPatch = {
     language: config.language,
@@ -131,7 +155,7 @@ function safePatch(config: UiSafeConfig, base?: UiSafeConfig): UiSafeConfigPatch
       ? { default_stream_idle_timeout_sec: config.default_stream_idle_timeout_sec }
       : {}),
     daemon: { ...config.daemon },
-    codex: { ...config.codex },
+    codex: normalizeCodexPatch(config.codex, base?.codex),
     auto_resume: { ...config.auto_resume },
     channels: Object.fromEntries(Object.entries(config.channels ?? {}).map(([name, rule]) => [name, {
       ...rule,
@@ -255,6 +279,7 @@ export class DashboardStore implements IDashboardStore {
   private stopped = false;
   private inspectorRequest = 0;
   private threadDetailRequest = 0;
+  private probeRequest = 0;
   private actionRequest: string | null = null;
 
   constructor(private readonly transport: IDashboardTransport, options: DashboardStoreOptions = {}) {
@@ -293,6 +318,7 @@ export class DashboardStore implements IDashboardStore {
       configSaving: false,
       autoSaveStatus: 'idle',
       probingEngines: false,
+      verifyingSandbox: false,
       configConflict: null,
       settingsTab: 'general',
       settingsSearch: '',
@@ -840,10 +866,15 @@ export class DashboardStore implements IDashboardStore {
     await this.loadConfig();
   }
 
-  async probeEnginesNow(): Promise<void> {
+  async probeEnginesNow(req?: AppProbeEnginesRequest): Promise<void> {
+    if (this.state.verifyingSandbox) return;
+    const seq = ++this.probeRequest;
     this.update({ probingEngines: true, lastError: null });
     try {
-      const result = await this.transport.probeEngines();
+      const result = req === undefined
+        ? await this.transport.probeEngines()
+        : await this.transport.probeEngines(req);
+      if (this.stopped || seq !== this.probeRequest) return;
       const currentView = this.state.configView;
       if (currentView) {
         this.update({
@@ -852,6 +883,7 @@ export class DashboardStore implements IDashboardStore {
         });
       } else {
         const freshView = await this.transport.fetchConfig();
+        if (this.stopped || seq !== this.probeRequest) return;
         this.update({
           configView: { ...freshView, engines: result.engines },
           configDraft: this.state.configDraft ?? freshView.config,
@@ -859,7 +891,59 @@ export class DashboardStore implements IDashboardStore {
         });
       }
     } catch (error) {
-      this.update({ probingEngines: false, lastError: errorMessage(error) });
+      if (!this.stopped && seq === this.probeRequest) {
+        this.update({ probingEngines: false, lastError: errorMessage(error) });
+      }
+    }
+  }
+
+  async verifyCodexSandbox(codexModel?: string): Promise<boolean> {
+    if (this.state.verifyingSandbox) return false;
+    const seq = ++this.probeRequest;
+    const model = normalizeProbeModel(codexModel);
+    const request: AppProbeEnginesRequest = {
+      verify_sandbox: true,
+      force_refresh: true,
+      ...(model !== undefined ? { codex_model: model } : {}),
+    };
+    this.update({ verifyingSandbox: true, probingEngines: false, actionFeedback: null, lastError: null });
+    try {
+      const result = await this.transport.probeEngines(request);
+      if (this.stopped || seq !== this.probeRequest) return false;
+      const currentView = this.state.configView;
+      let nextView: AppConfigView;
+      let nextDraft = this.state.configDraft;
+      if (currentView) {
+        nextView = { ...currentView, engines: result.engines };
+      } else {
+        const freshView = await this.transport.fetchConfig();
+        if (this.stopped || seq !== this.probeRequest) return false;
+        nextView = { ...freshView, engines: result.engines };
+        nextDraft = nextDraft ?? freshView.config;
+      }
+      const codexProbe = result.engines.find((entry) => entry.engine === 'codex');
+      const verified = codexProbe?.sandbox_verified === true && codexProbe.readonly_tier === 1;
+      const feedback = verified
+        ? { ok: true, message: 'verify_sandbox_passed' }
+        : {
+            ok: false,
+            message: codexProbe?.sandbox_warning || codexProbe?.error || 'verify_sandbox_degraded',
+          };
+      this.update({
+        configView: nextView,
+        configDraft: nextDraft,
+        verifyingSandbox: false,
+        actionFeedback: feedback,
+      });
+      return verified;
+    } catch (error) {
+      if (!this.stopped && seq === this.probeRequest) {
+        this.update({
+          verifyingSandbox: false,
+          actionFeedback: { ok: false, message: errorMessage(error) },
+        });
+      }
+      return false;
     }
   }
 

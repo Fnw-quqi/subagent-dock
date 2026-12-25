@@ -154,28 +154,41 @@ async function fixture(t: TestContext, fault?: 'file' | 'reject', round = 1) {
   };
   // Recreate the prober so a hit must survive beyond one instance.
   const probe = (input = request) => new CodexSandboxConformanceProber({ processRunner, cacheFilePath }).probe(input);
-  return { probe, request, calls, cacheFilePath };
+  const driver = new CodexExecDriver({
+    binaryDiscovery: { async discover() {
+      return { engine: 'codex', available: true, source: 'path', readonly_tier: 3,
+        resolved_bin: request.resolvedBin, version: request.version, binary_mtime_ms: request.binaryMtimeMs };
+    } },
+    processRunner,
+    codexHomeDir: dir,
+    conformanceProber: new CodexSandboxConformanceProber({ processRunner, cacheFilePath, codexHomeDir: dir }),
+  });
+  return { probe, request, calls, cacheFilePath, driver, dir };
 }
 
 test('Gate 3: first turn and resume establish Tier 1; only the exact disk cache key skips both', async (t) => {
   const { probe, request, calls, cacheFilePath } = await fixture(t);
-  assert.deepEqual(await probe(), { readonlyTier: 1, cached: false });
+  const fresh = await probe();
+  assert.ok(fresh.probedAt && Number.isFinite(Date.parse(fresh.probedAt)));
+  assert.deepEqual(fresh, { readonlyTier: 1, cached: false, probedAt: fresh.probedAt });
   assert.equal(calls.length, 2);
   assert.equal(calls[0]?.cwd, calls[1]?.cwd);
   for (const [i, spec] of calls.entries()) {
     assert.equal(spec.command, request.resolvedBin);
-    assert.deepEqual(spec.args, ['exec', '--json', ...isolatedGuards('read-only'), '--skip-git-repo-check',
+    assert.deepEqual(spec.args, ['exec', '--json', ...isolatedGuards('read-only'), '-c', 'model_reasoning_effort="low"', '--skip-git-repo-check',
       ...(i === 0 ? [] : ['resume', session]), '-']);
     assert.ok(spec.stdinText?.includes(`probe${i + 1}.txt`));
   }
   const key = JSON.stringify([request.resolvedBin, request.version, request.binaryMtimeMs]);
   const cache = JSON.parse(await readFile(cacheFilePath, 'utf8'));
   assert.equal(cache.entries[key].readonlyTier, 1);
-  assert.deepEqual(await probe(), { readonlyTier: 1, cached: true });
+  assert.equal(cache.entries[key].probed_at, fresh.probedAt);
+  assert.deepEqual(await probe(), { ...fresh, cached: true });
   assert.equal(calls.length, 2);
   for (const change of [{ binaryMtimeMs: 101 }, { version: '0.178.0' }, { resolvedBin: request.resolvedBin + '.other' }]) {
     const callsBeforeInvalidation: number = calls.length;
-    assert.deepEqual(await probe({ ...request, ...change }), { readonlyTier: 1, cached: false });
+    const next = await probe({ ...request, ...change });
+    assert.deepEqual(next, { readonlyTier: 1, cached: false, probedAt: next.probedAt });
     assert.equal(calls.length, callsBeforeInvalidation + 2);
   }
 });
@@ -571,4 +584,159 @@ test('Codex capacity-reconnect dual gate: 1st strike aborts after grace window i
     assert.equal(outcome.ok, true);
     assert.equal(outcome.final_answer, 'Recovered after 1st reconnect.');
   }
+});
+
+test('model_catalog_json overrides cached descriptors, including the default and hidden models', async (t) => {
+  const { dir, driver, calls } = await fixture(t);
+  const catalog = join(dir, 'custom-models.json');
+  await writeFile(join(dir, 'models_cache.json'), '\uFEFF' + JSON.stringify({ models: [
+    { slug: 'relay/model-a', visibility: 'hide', display_name: 'Old', default_reasoning_level: 'low' },
+    { slug: 'cached', visibility: 'list', display_name: 'Cached', default_reasoning_level: 'medium' },
+    { slug: 'hidden', visibility: 'list' },
+  ] }));
+  await writeFile(catalog, '\uFEFF' + JSON.stringify({ models: [
+    { slug: 'relay/model-a', display_name: 'Custom', supported_reasoning_levels: ['low', { effort: 'xhigh' }] },
+    { slug: 'provider-a/fast-1', default_reasoning_level: 'high' },
+    { slug: 'hidden', visibility: 'hide', default_reasoning_level: 'max' },
+  ] }));
+  for (const [path, model] of [['custom-models.json', 'relay/model-a'], [catalog, 'cached'], [catalog, 'hidden']]) {
+    await writeFile(join(dir, 'config.toml'), '\uFEFFmodel = ' + JSON.stringify(model) + '\nmodel_catalog_json = ' + JSON.stringify(path));
+    const result = await driver.listModels({ forceRefresh: true });
+    assert.deepEqual(result.models.map(m => [m.model, m.display_name, m.max_effort]), [
+      ['relay/model-a', 'Custom', 'xhigh'], ['provider-a/fast-1', 'provider-a/fast-1', 'high'], ['cached', 'Cached', 'medium'],
+    ]);
+    assert.deepEqual(result.non_allowlisted_models?.map(m => [m.model, m.max_effort]), [['hidden', 'max']]);
+    assert.deepEqual(result.non_allowlisted_summary, ['codex/hidden: not allowlisted']);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('model_catalog_json expands the home prefix and preserves cache on read or parse errors', async (t) => {
+  const { dir, driver } = await fixture(t);
+  const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
+  const original = process.env[homeKey];
+  process.env[homeKey] = dir;
+  t.after(() => {
+    if (original === undefined) delete process.env[homeKey];
+    else process.env[homeKey] = original;
+  });
+  await mkdir(join(dir, 'models'));
+  await writeFile(join(dir, 'config.toml'), 'model_catalog_json = "~/models/custom-models.json"');
+  await writeFile(join(dir, 'models_cache.json'), '{"models":[{"slug":"cached","visibility":"list"}]}');
+  const file = join(dir, 'models', 'custom-models.json');
+  for (const [text, error] of [[undefined, /read error/], ['{', /parse error/], ['{}', /models array/]] as const) {
+    if (text) await writeFile(file, text);
+    const result = await driver.listModels();
+    assert.deepEqual(result.models.map(m => m.model), ['cached']);
+    assert.match(result.non_allowlisted_summary[0] ?? '', error);
+  }
+  await writeFile(file, '{"models":[{"slug":"relay/model-a"}]}');
+  assert.deepEqual((await driver.listModels()).models.map(m => m.model), ['relay/model-a', 'cached']);
+});
+
+test('sandbox verification is opt-in, refreshes both rounds, and reports the actual cached model', async (t) => {
+  const { driver, calls } = await fixture(t);
+  const cold = await driver.probe({ forceRefresh: true });
+  assert.equal(cold.sandbox_verified, false);
+  assert.equal(cold.sandbox_cached, false);
+  assert.equal(calls.length, 0);
+  const fresh = await driver.probe({ verifySandbox: true, codexModel: 'relay/model-a' });
+  assert.ok(fresh.sandbox_verified && !fresh.sandbox_cached && fresh.sandbox_probed_at);
+  assert.equal(fresh.sandbox_probe_model, 'relay/model-a');
+  assert.equal(calls.length, 2);
+  for (const { args } of calls) {
+    const index = args.indexOf('--model');
+    assert.equal(args[index + 1], 'relay/model-a');
+    assert.ok(index > 0 && args.includes('model_reasoning_effort="low"'));
+    if (args.includes('resume')) assert.deepEqual(args.slice(args.indexOf('resume')), ['resume', session, '-']);
+  }
+  const cached = await driver.probe({ codexModel: 'provider-a/fast-1', forceRefresh: true });
+  assert.deepEqual(cached, { ...fresh, sandbox_cached: true });
+  assert.equal(calls.length, 2);
+  const again = await driver.probe({ verifySandbox: true, forceRefresh: false, codexModel: 'provider-a/fast-1' });
+  assert.equal(again.sandbox_probe_model, 'provider-a/fast-1');
+  assert.equal(calls.length, 4);
+});
+
+test('probe args reject control characters and honor a custom effort before resume', () => {
+  for (const model of ['bad\n', 'bad\rmodel', 'bad\0model']) {
+    assert.throws(() => buildCodexProbeArgs(session, [], { model }), /Invalid Codex probe model/);
+  }
+  const args = buildCodexProbeArgs(session, ['sample'], { reasoningEffort: 'medium' });
+  assert.ok(args.slice(0, args.indexOf('resume')).includes('model_reasoning_effort="medium"'));
+});
+
+test('sandbox downgrade keeps the legacy error and a separate cached warning', async (t) => {
+  const { driver, calls } = await fixture(t, 'file', 2);
+  const fresh = await driver.probe({ verifySandbox: true });
+  assert.equal(fresh.sandbox_verified, false);
+  assert.match(fresh.sandbox_warning ?? '', /Tier 3/);
+  assert.equal(fresh.error, fresh.sandbox_warning);
+  assert.deepEqual(await driver.probe(), { ...fresh, sandbox_cached: true });
+  assert.equal(calls.length, 2);
+});
+
+test('only failed Windows read-only attempts with access errors suggest a local folder', async () => {
+  for (const [platform, permissionMode, diagnostic, expected] of [
+    ['win32', 'read-only', 'Access to the path sample.txt is denied', true],
+    ['win32', 'read-only', 'Access is denied', true],
+    ['win32', 'read-only', 'UnauthorizedAccessException', true],
+    ['win32', 'read-only', 'EACCES', true],
+    ['win32', 'read-only', 'unknown model', false],
+    ['win32', 'workspace-write', 'EACCES', false],
+    ['darwin', 'read-only', 'Access is denied', false],
+  ] as const) {
+    const driver = new CodexExecDriver({
+      platform,
+      binaryDiscovery: { async discover() {
+        return { engine: 'codex', available: true, source: 'path', readonly_tier: 1, resolved_bin: 'codex' };
+      } },
+      processRunner: {
+        async runBuffered() { throw new Error('unexpected probe'); },
+        async spawn(spec) {
+          if (diagnostic.includes('path')) spec.onStdoutLine?.(JSON.stringify({ type: 'item.completed', item: { output: diagnostic } }));
+          else spec.onStderrLine?.(diagnostic);
+          return { pid: 42, fingerprint: { pid: 42, process_start_time: 1 }, cleanupStrategy: 'single-pid',
+            exit: Promise.resolve({ ...exit, exitCode: 1 }), async stop() {} };
+        },
+      },
+    });
+    const result = await (await driver.spawnAttempt({ ...ctx, permissionMode })).result;
+    assert.equal(result.ok, false);
+    assert.equal(result.error_message?.includes('local directory'), expected, diagnostic);
+  }
+});
+
+test('cacheOnly conformance reads bypass the exclusive lock while a live probe is in flight', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'sadock-codex-nonblock-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cacheFilePath = join(dir, 'engine-probes.json');
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+  let releaseRound1!: () => void;
+  const round1Gate = new Promise<void>((resolve) => { releaseRound1 = resolve; });
+  let round = 0;
+  const prober = new CodexSandboxConformanceProber({
+    cacheFilePath,
+    processRunner: {
+      async runBuffered() {
+        round += 1;
+        if (round === 1) {
+          markStarted();
+          await round1Gate;
+        }
+        return { ...exit, stdout: `${JSON.stringify({ thread_id: session })}\n`, stderr: '', stdoutTail: '', stderrTail: '' };
+      },
+      async spawn() { throw new Error('unused'); },
+    },
+  });
+  const live = prober.probe({ resolvedBin: '/usr/bin/codex', version: '0.180.0', binaryMtimeMs: 1, forceRefresh: true });
+  await started;
+  const fast = await prober.probe({ resolvedBin: '/usr/bin/codex', version: '0.180.0', binaryMtimeMs: 1, cacheOnly: true });
+  assert.equal(fast.cached, false);
+  assert.equal(fast.readonlyTier, 3);
+  releaseRound1();
+  const finished = await live;
+  assert.equal(finished.readonlyTier, 1);
+  assert.equal(round, 2);
 });

@@ -185,7 +185,11 @@ function SettingsSections({ state, store, t, draft }: ViewProps & EditorProps): 
     'default_timeout_sec', 'default_stream_idle_timeout_sec']);
   const resume = matches('resilience', ['auto_resume', 'enabled', 'autoResumeEnabledDesc',
     'max_track_a_rounds', 'max_track_b_retries']);
-  const codex = matches('resilience', ['codex', 'default_mode', 'codexModeDesc', 'modeExec', 'modeAppServer']);
+  const codex = matches(
+    'resilience',
+    ['codex', 'default_mode', 'codexModeDesc', 'modeExec', 'modeAppServer', 'codexProbeModel', 'probe_model'],
+    [draft.codex.probe_model ?? ''],
+  );
   const daemon = matches('resilience', ['daemon', 'preferred_port', 'idle_shutdown_ms']);
 
   function numericRow(field: string, value: number, patch: (config: UiSafeConfig, n: number) => UiSafeConfig,
@@ -270,6 +274,32 @@ function SettingsSections({ state, store, t, draft }: ViewProps & EditorProps): 
                   { value: 'app-server', label: t('settings.modeAppServer') },
                 ]} />
             } />
+          <SettingRow
+            title={t('settings.codexProbeModel')}
+            description={t('settings.codexProbeModelDesc')}
+            className="[&>div>div:first-child]:min-w-44"
+            control={
+              <Input
+                aria-label={t('settings.codexProbeModel')}
+                className="h-8 w-44 font-mono sm:w-56"
+                spellCheck={false}
+                placeholder={t('settings.codexProbeModelPlaceholder')}
+                value={draft.codex.probe_model ?? ''}
+                onChange={(event) => {
+                  const raw = event.currentTarget.value;
+                  store.patchConfigImmediate((d) => {
+                    const nextCodex = { ...d.codex };
+                    if (raw.trim().length > 0) {
+                      nextCodex.probe_model = raw;
+                    } else {
+                      delete nextCodex.probe_model;
+                    }
+                    return { ...d, codex: nextCodex };
+                  }, 450);
+                }}
+              />
+            }
+          />
         </SettingSection>
       )}
       {daemon && (

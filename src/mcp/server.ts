@@ -602,7 +602,7 @@ export function createSadockMcpServer(options: CreateSadockMcpServerOptions): Mc
       'app_probe_engines',
       {
         title: 'App Probe Engines',
-        description: 'Probe installed subagent engines asynchronously (app-only).',
+        description: 'Probe installed engines (app-only). Sandbox status is cached unless verify_sandbox runs two Codex turns with the optional codex_model.',
         inputSchema: asExtAppsSchema(unwrapZodEffects(APP_TOOL_SCHEMAS.app_probe_engines.input)),
         outputSchema: asExtAppsSchema(unwrapZodEffects(APP_TOOL_SCHEMAS.app_probe_engines.output)),
         _meta: appOnlyMeta,
@@ -610,7 +610,18 @@ export function createSadockMcpServer(options: CreateSadockMcpServerOptions): Mc
       (args: unknown, extra: ToolHandlerExtra) =>
         runToolSafely(extra, async () => {
           const parsed = parseToolInput(APP_TOOL_SCHEMAS.app_probe_engines.input, args);
-          const raw = await options.client.appProbeEngines(parsed);
+          const runProbe = () => options.client.appProbeEngines(parsed);
+          const raw = parsed.verify_sandbox
+            ? await withProgressHeartbeat(
+                extra,
+                {
+                  startMessage: 'Verifying Codex read-only sandbox (two-round conformance probe)...',
+                  tickMessage: (elapsedSec) => `Codex sandbox verification still running (${elapsedSec}s)...`,
+                  intervalMs: progressIntervalMs,
+                },
+                runProbe,
+              )
+            : await runProbe();
           const validated = parseToolOutput(APP_TOOL_SCHEMAS.app_probe_engines.output, raw);
           return formatAppProbeEnginesResult(validated);
         }),

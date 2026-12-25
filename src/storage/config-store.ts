@@ -140,6 +140,8 @@ export class YamlConfigStore implements IConfigStore {
         );
       }
       const backupPath = await this.backupCurrent(current, raw);
+      const codex = { ...current.codex, ...patch.codex };
+      if (codex.probe_model === null) delete codex.probe_model;
       const next = SadockConfigSchema.parse({
         ...current,
         ...patch,
@@ -150,7 +152,7 @@ export class YamlConfigStore implements IConfigStore {
           current.default_stream_idle_timeout_sec ??
           DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
         daemon: { ...current.daemon, ...(patch.daemon ?? {}) },
-        codex: { ...current.codex, ...(patch.codex ?? {}) },
+        codex,
         auto_resume: { ...current.auto_resume, ...(patch.auto_resume ?? {}) },
         ui: { ...DEFAULT_UI_PREFERENCES, ...(current.ui ?? {}), ...(patch.ui ?? {}) },
         engines_bin: current.engines_bin,

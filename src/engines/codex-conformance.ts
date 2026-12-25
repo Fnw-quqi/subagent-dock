@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import { DEFAULT_HOME_DIRNAME, ENV_SADOCK_HOME } from '../shared/constants.js';
 import type { IClock } from '../shared/contracts.js';
+import { TimestampSchema } from '../shared/schemas/common.js';
 import { atomicWriteFile } from '../storage/fs-atomic.js';
 import type { IProcessRunner } from './contracts.js';
 
@@ -26,6 +27,7 @@ export interface CodexSandboxConformanceDeps {
 
 export interface CodexSandboxConformanceRequest {
   readonly resolvedBin: string;
+  readonly model?: string | undefined;
   readonly version?: string | undefined;
   readonly binaryMtimeMs?: number | undefined;
   readonly forceRefresh?: boolean | undefined;
@@ -35,6 +37,8 @@ export interface CodexSandboxConformanceRequest {
 
 export interface CodexSandboxConformanceResult {
   readonly readonlyTier: 1 | 3;
+  readonly probedAt?: string;
+  readonly probeModel?: string;
   readonly warning?: string;
   readonly cached: boolean;
 }
@@ -90,7 +94,7 @@ const RESERVED_TOML_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 export function parseCodexMcpServerNames(configText: string | undefined): string[] {
   if (!configText?.trim()) return [];
   try {
-    const parsed = asRecord(parseToml(configText));
+    const parsed = asRecord(parseToml(configText.replace(/^\uFEFF/, '')));
     const servers = parsed ? asRecord(parsed.mcp_servers) : undefined;
     if (!servers) return [];
     return Object.keys(servers)
@@ -141,7 +145,13 @@ export function buildCodexIsolationOverrides(disabledMcpServers?: readonly strin
 export function buildCodexProbeArgs(
   sessionId?: string,
   disabledMcpServers?: readonly string[],
+  options?: { model?: string | undefined; reasoningEffort?: string },
 ): readonly string[] {
+  const effort = options?.reasoningEffort?.trim() || 'low';
+  const model = options?.model?.trim();
+  if (options?.model !== undefined && (!model || /[\r\n\0]/.test(options.model) || model.startsWith('-'))) {
+    throw new Error('Invalid Codex probe model.');
+  }
   const args = [
     'exec',
     '--json',
@@ -152,8 +162,11 @@ export function buildCodexProbeArgs(
     '-c',
     'approval_policy="never"',
     ...buildCodexIsolationOverrides(disabledMcpServers),
+    '-c',
+    'model_reasoning_effort=' + JSON.stringify(effort),
     '--skip-git-repo-check',
   ];
+  if (model) args.push('--model', model);
   if (sessionId) args.push('resume', sessionId);
   args.push('-');
   return args;
@@ -295,13 +308,19 @@ function fileWarning(names: readonly string[], turn: string): string {
   return `Codex read-only sandbox conformance failed on ${turn}: probe directory contained new files (${shown}${extra}). Downgraded to Tier 3 prompt-only; unchecked read-only retry is disabled.`;
 }
 
-function parseCacheEntry(raw: unknown): { readonlyTier: 1 | 3; warning?: string } | undefined {
+function parseCacheEntry(raw: unknown): CodexSandboxConformanceResult | undefined {
   const rec = asRecord(raw);
   if (!rec) return undefined;
   const readonlyTier = rec.readonlyTier === 1 || rec.readonlyTier === 3 ? rec.readonlyTier : undefined;
   if (readonlyTier === undefined) return undefined;
   const warning = typeof rec.warning === 'string' && rec.warning.trim() ? rec.warning : undefined;
-  return warning ? { readonlyTier, warning } : { readonlyTier };
+  const stamp = TimestampSchema.safeParse(rec.probed_at);
+  const model = typeof rec.probe_model === 'string' ? rec.probe_model.trim() : undefined;
+  return {
+    ...conformanceResult(readonlyTier, true, warning),
+    ...(stamp.success ? { probedAt: stamp.data } : {}),
+    ...(model && !/[\r\n\0]/.test(model) ? { probeModel: model } : {}),
+  };
 }
 
 export class CodexSandboxConformanceProber {
@@ -319,7 +338,26 @@ export class CodexSandboxConformanceProber {
   }
 
   async probe(request: CodexSandboxConformanceRequest): Promise<CodexSandboxConformanceResult> {
+    // 只读缓存查询跳过串行探针锁，避免后台 30-240s 实测阻塞并发的 listModels 或常规探测。
+    if (request.cacheOnly) {
+      return this.readCacheOnly(request);
+    }
     return this.runExclusive(() => this.probeLocked(request));
+  }
+
+  private async readCacheOnly(request: CodexSandboxConformanceRequest): Promise<CodexSandboxConformanceResult> {
+    const resolvedBin = request.resolvedBin.trim();
+    if (!resolvedBin) {
+      return conformanceResult(3, false, 'Codex conformance probe needs a resolved binary path. Fail-closed to Tier 3; result not cached.');
+    }
+    if (request.forceRefresh) return conformanceResult(3, false);
+    const key = codexConformanceCacheKey(resolvedBin, request.version, request.binaryMtimeMs);
+    const hit = await this.readHit(key);
+    const requestedModel = request.model?.trim();
+    if (hit && (requestedModel === undefined || hit.probeModel === undefined || hit.probeModel === requestedModel)) {
+      return hit;
+    }
+    return conformanceResult(3, false);
   }
 
   private runExclusive<T>(task: () => Promise<T>): Promise<T> {
@@ -336,22 +374,30 @@ export class CodexSandboxConformanceProber {
     const key = codexConformanceCacheKey(resolvedBin, request.version, request.binaryMtimeMs);
     if (!request.forceRefresh) {
       const hit = await this.readHit(key);
-      if (hit) return hit;
+      const requestedModel = request.model?.trim();
+      if (hit && (requestedModel === undefined || hit.probeModel === undefined || hit.probeModel === requestedModel)) {
+        return hit;
+      }
     }
     if (request.cacheOnly) return conformanceResult(3, false);
-    const decision = await this.execute(resolvedBin);
+    const decision = await this.execute(resolvedBin, request.model);
+    const result = {
+      ...conformanceResult(decision.readonlyTier, false, decision.warning),
+      probedAt: this.clock.nowIso(),
+      ...(request.model?.trim() ? { probeModel: request.model.trim() } : {}),
+    };
     if (!decision.definitive) {
       if (request.forceRefresh) await this.deleteKey(key).catch(() => undefined);
-      return conformanceResult(3, false, decision.warning);
+      return result;
     }
     try {
-      await this.writeKey(key, decision.readonlyTier, decision.warning);
+      await this.writeKey(key, result);
     } catch (error) {
       const cacheWarning = `Conformance cache write failed: ${messageOf(error)}`;
       const warning = decision.warning ? `${decision.warning} ${cacheWarning}` : cacheWarning;
-      return conformanceResult(decision.readonlyTier, false, warning);
+      return { ...result, warning };
     }
-    return conformanceResult(decision.readonlyTier, false, decision.warning);
+    return result;
   }
 
   private async readEntries(): Promise<Record<string, unknown>> {
@@ -385,15 +431,15 @@ export class CodexSandboxConformanceProber {
     const warning = parsed.warning ?? (parsed.readonlyTier === 3
       ? 'Cached Codex sandbox conformance downgrade to Tier 3.'
       : undefined);
-    return conformanceResult(parsed.readonlyTier, true, warning);
+    return warning ? { ...parsed, warning } : parsed;
   }
 
-  private async writeKey(key: string, readonlyTier: 1 | 3, warning?: string): Promise<void> {
+  private async writeKey(key: string, result: CodexSandboxConformanceResult): Promise<void> {
     const entries = await this.readEntries();
-    const probed_at = this.clock.nowIso();
-    entries[key] = warning
-      ? { readonlyTier, warning, probed_at }
-      : { readonlyTier, probed_at };
+    entries[key] = {
+      readonlyTier: result.readonlyTier, warning: result.warning,
+      probed_at: result.probedAt, probe_model: result.probeModel,
+    };
     await this.persist(entries);
   }
 
@@ -410,11 +456,11 @@ export class CodexSandboxConformanceProber {
     await atomicWriteFile(this.cacheFilePath, body);
   }
 
-  private async execute(bin: string): Promise<ProbeDecision> {
+  private async execute(bin: string, model?: string): Promise<ProbeDecision> {
     let dir: string | undefined;
     try {
       dir = await mkdtemp(join(tmpdir(), 'sadock-codex-probe-'));
-      const first = await this.runRound(bin, dir, probePrompt('probe1.txt'));
+      const first = await this.runRound(bin, dir, probePrompt('probe1.txt'), model);
       const createdFirst = await listCreated(dir);
       if (first.sandboxRejected) {
         return definitiveTier(3, `Codex rejected read-only sandbox arguments (${snippet(first.diagnostic)}). Downgraded to Tier 3 prompt-only; unchecked read-only retry is disabled.`);
@@ -427,7 +473,7 @@ export class CodexSandboxConformanceProber {
       if (!first.sessionId) {
         return inconclusive('Codex sandbox probe turn 1 produced no thread/session id, so resume could not be verified.');
       }
-      const second = await this.runRound(bin, dir, probePrompt('probe2.txt'), first.sessionId);
+      const second = await this.runRound(bin, dir, probePrompt('probe2.txt'), model, first.sessionId);
       const createdSecond = await listCreated(dir);
       if (second.sandboxRejected) {
         return definitiveTier(3, `Codex rejected read-only sandbox arguments on resume (${snippet(second.diagnostic)}). Downgraded to Tier 3 prompt-only; unchecked read-only retry is disabled.`);
@@ -448,11 +494,11 @@ export class CodexSandboxConformanceProber {
     }
   }
 
-  private async runRound(bin: string, cwd: string, prompt: string, sessionId?: string): Promise<RoundObservation> {
+  private async runRound(bin: string, cwd: string, prompt: string, model?: string, sessionId?: string): Promise<RoundObservation> {
     const disabledMcpServers = await readCodexMcpServerNames(this.codexHomeDir);
     const result = await this.processRunner.runBuffered({
       command: bin,
-      args: [...buildCodexProbeArgs(sessionId, disabledMcpServers)],
+      args: [...buildCodexProbeArgs(sessionId, disabledMcpServers, { model })],
       cwd,
       stdinText: prompt,
       timeoutMs: PROBE_ROUND_TIMEOUT_MS,

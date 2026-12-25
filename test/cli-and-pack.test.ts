@@ -240,7 +240,7 @@ describe('runCli behavior and exit codes', () => {
     assert.equal(empty.out, short.out);
     assert.match(empty.out, /Usage \/ 用法: sadock <command>/);
     assert.match(empty.out, /多引擎子代理编排器/);
-    assert.match(empty.out, /\(sadock v0\.1\.0\)/);
+    assert.match(empty.out, /\(sadock v0\.1\.1\)/);
     const section = /^Subcommands \/ 子命令:\n((?:  .+\n)+)/m.exec(empty.out)?.[1];
     assert.ok(section, `Missing Subcommands / 子命令 banner:\n${empty.out}`);
     const names = section.trimEnd().split('\n').map((line) => {
@@ -250,13 +250,13 @@ describe('runCli behavior and exit codes', () => {
     assert.deepEqual(names, SUBCOMMANDS);
   });
 
-  it('returns 0 and prints sadock v0.1.0 for --version and -v', () => {
-    assert.equal(VERSION, '0.1.0');
+  it('returns 0 and prints sadock v0.1.1 for --version and -v', () => {
+    assert.equal(VERSION, '0.1.1');
     for (const flag of ['--version', '-v'] as const) {
       const result = capture([flag]);
       assert.equal(result.code, 0, flag);
       assert.equal(result.err, '', flag);
-      assert.equal(result.out, 'sadock v0.1.0', flag);
+      assert.equal(result.out, 'sadock v0.1.1', flag);
     }
   });
 
@@ -305,7 +305,7 @@ describe('runCli behavior and exit codes', () => {
     const output = execFileSync(process.execPath, [distCli, '--version'], {
       encoding: 'utf8',
     });
-    assert.equal(output, 'sadock v0.1.0\n');
+    assert.equal(output, 'sadock v0.1.1\n');
   });
 });
 

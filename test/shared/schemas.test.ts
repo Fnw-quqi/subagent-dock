@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   AbsolutePathSchema,
   AppJobActionInputSchema,
+  AppProbeEnginesInputSchema,
   AppSaveConfigInputSchema,
   AppSnapshotOutputSchema,
+  CodexModelSlugSchema,
   DAEMON_ROUTES,
   DashboardInputSchema,
   DashboardUrlSchema,
@@ -377,5 +379,16 @@ describe('PRD §3.2 / §5.2 app-private tools and anti-RCE contracts', () => {
   it('publishes the health and single-use auth-exchange routes', () => {
     assert.equal(DAEMON_ROUTES.HEALTHZ, '/healthz');
     assert.equal(DAEMON_ROUTES.AUTH_EXCHANGE, '/auth/exchange');
+  });
+
+  it('rejects leading flags, control characters, and overly long slugs in CodexModelSlugSchema', () => {
+    for (const invalid of ['-flag', '  --model', 'model\nname', 'model\rname', 'model\0name', 'a'.repeat(257)]) {
+      assert.equal(CodexModelSlugSchema.safeParse(invalid).success, false, `accepted ${JSON.stringify(invalid)}`);
+      assert.equal(UiSafeConfigPatchSchema.safeParse({ codex: { probe_model: invalid } }).success, false);
+      assert.equal(AppProbeEnginesInputSchema.safeParse({ codex_model: invalid }).success, false);
+    }
+    assert.equal(UiSafeConfigPatchSchema.safeParse({ codex: { probe_model: 'relay/model-a' } }).success, true);
+    assert.equal(UiSafeConfigPatchSchema.safeParse({ codex: { probe_model: null } }).success, true);
+    assert.equal(AppProbeEnginesInputSchema.safeParse({ verify_sandbox: true, codex_model: 'relay/model-a' }).success, true);
   });
 });

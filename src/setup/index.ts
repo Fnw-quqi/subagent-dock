@@ -698,6 +698,12 @@ function buildSummaryLines(params: {
         '[DSH] 不改动 headless/acp，安装后请重启 DSH / headless/acp untouched. Restart DSH after setup.',
       );
     }
+    if (hosts.includes('codex') || hosts.includes('dsh')) {
+      lines.push(
+        '[DEPRECATION] v0.2.0 将移除 --host=codex、--host=dsh 和 dsh-plugin-subagent-dock。其他 MCP 客户端请使用标准 mcp_config.json 配置。',
+        '[DEPRECATION] v0.2.0 will remove --host=codex, --host=dsh and dsh-plugin-subagent-dock. Use standard mcp_config.json for other MCP clients.',
+      );
+    }
   }
 
   return lines;

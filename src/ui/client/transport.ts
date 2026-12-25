@@ -2,11 +2,13 @@ import { App, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from
 import { z } from 'zod/v4';
 import {
   UI_DAEMON_TOKEN_HEADER,
+  UI_SANDBOX_PROBE_TIMEOUT_MS,
   type AppConfigView,
   type AppJobActionRequest,
   type AppJobActionResponse,
   type AppJobLogsRequest,
   type AppJobLogsResponse,
+  type AppProbeEnginesRequest,
   type AppProbeEnginesResponse,
   type AppSaveConfigRequest,
   type AppSaveConfigResponse,
@@ -134,7 +136,7 @@ abstract class DashboardTransportBase {
     this.listeners.clear();
   }
 
-  protected abstract invoke<T>(name: ToolName, args: Payload): Promise<T>;
+  protected abstract invoke<T>(name: ToolName, args: Payload, options?: { readonly timeoutMs?: number }): Promise<T>;
 
   fetchSnapshot(sinceVersion?: number): Promise<AppSnapshot> {
     const args: AppSnapshotRequest = sinceVersion === undefined ? {} : { since_version: sinceVersion };
@@ -159,7 +161,18 @@ abstract class DashboardTransportBase {
     return this.invoke<AppSaveConfigResponse>('app_save_config', req);
   }
 
-  probeEngines(): Promise<AppProbeEnginesResponse> { return this.invoke<AppProbeEnginesResponse>('app_probe_engines', {}); }
+  probeEngines(req: AppProbeEnginesRequest = {}): Promise<AppProbeEnginesResponse> {
+    const args: AppProbeEnginesRequest = {};
+    if (req.verify_sandbox !== undefined) args.verify_sandbox = req.verify_sandbox;
+    if (req.force_refresh !== undefined) args.force_refresh = req.force_refresh;
+    if (typeof req.codex_model === 'string') {
+      const trimmed = req.codex_model.trim();
+      if (trimmed.length > 0) args.codex_model = trimmed;
+    }
+    // 实测沙箱探针双轮最长可达 240s，显式放宽前端传输超时上限，避免被 MCP 默认 60s 超时误杀。
+    const options = args.verify_sandbox === true ? { timeoutMs: UI_SANDBOX_PROBE_TIMEOUT_MS } : undefined;
+    return this.invoke<AppProbeEnginesResponse>('app_probe_engines', args, options);
+  }
 }
 
 function toFileUri(filePath: string): string {
@@ -180,15 +193,23 @@ function applyContext(context: ReturnType<App['getHostContext']>): void {
   if (context.styles?.css?.fonts) applyHostFonts(context.styles.css.fonts);
 }
 
+export interface AgyMcpTransportOptions {
+  readonly createApp?: () => App;
+}
+
 export class AgyMcpDashboardTransport extends DashboardTransportBase implements IDashboardTransport {
   readonly mode = 'agy-mcp';
   private app: App | undefined;
+  private readonly createApp: (() => App) | undefined;
 
-  constructor() { super('authenticated'); }
+  constructor(options: AgyMcpTransportOptions = {}) {
+    super('authenticated');
+    this.createApp = options.createApp;
+  }
 
   async connect(): Promise<void> {
     if (this.app) return;
-    const app = new App({ name: 'Subagent Dock', version: '0.1.0' }, {});
+    const app = this.createApp ? this.createApp() : new App({ name: 'Subagent Dock', version: '0.1.0' }, {});
     this.app = app;
     const notify = (reason: string, data?: unknown, jobId?: string) => {
       if (this.app !== app) return;
@@ -265,9 +286,15 @@ export class AgyMcpDashboardTransport extends DashboardTransportBase implements 
     }
   }
 
-  protected async invoke<T>(name: ToolName, args: Payload): Promise<T> {
+  protected async invoke<T>(
+    name: ToolName,
+    args: Payload,
+    options?: { readonly timeoutMs?: number },
+  ): Promise<T> {
     if (!this.app) throw new DashboardTransportError('TRANSPORT', 'MCP app is not connected');
-    const result = await this.app.callServerTool({ name, arguments: args });
+    const result = options?.timeoutMs !== undefined
+      ? await this.app.callServerTool({ name, arguments: args }, { timeout: options.timeoutMs })
+      : await this.app.callServerTool({ name, arguments: args });
     if (result.isError) {
       const block = result.content[0];
       throw responseError(block?.type === 'text' ? decode(block.text) : result.structuredContent);
@@ -376,7 +403,12 @@ export class WebLoopbackDashboardTransport extends DashboardTransportBase implem
     this.setConnection('disconnected', 'needs_code');
   }
 
-  private async request(method: string, path: string, args: Payload): Promise<unknown> {
+  private async request(
+    method: string,
+    path: string,
+    args: Payload,
+    options?: { readonly timeoutMs?: number },
+  ): Promise<unknown> {
     const generation = this.#generation;
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (path !== '/auth/exchange') {
@@ -394,9 +426,30 @@ export class WebLoopbackDashboardTransport extends DashboardTransportBase implem
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(args);
     }
-    const response = await this.#fetch(path, init);
-    if (response.status === 401 && generation === this.#generation) this.requireCode();
-    const body: unknown = await response.json().catch(() => undefined);
+    let timeoutId: ReturnType<typeof globalThis.setTimeout> | undefined;
+    let timedOut = false;
+    if (options?.timeoutMs !== undefined && typeof AbortController !== 'undefined') {
+      const controller = new AbortController();
+      init.signal = controller.signal;
+      timeoutId = globalThis.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, options.timeoutMs);
+    }
+    let response: Pick<Response, 'ok' | 'status' | 'json'>;
+    let body: unknown;
+    try {
+      response = await this.#fetch(path, init);
+      if (response.status === 401 && generation === this.#generation) this.requireCode();
+      body = await response.json().catch(() => undefined);
+    } catch (error) {
+      if (timedOut) {
+        throw new DashboardTransportError('JOB_TIMEOUT', 'Sandbox verification request timed out');
+      }
+      throw error;
+    } finally {
+      if (timeoutId !== undefined) globalThis.clearTimeout(timeoutId);
+    }
     if (!response.ok || response.status === 401) throw responseError(body, response.status);
     if (generation !== this.#generation) throw new DashboardTransportError('CANCELLED', 'Connection changed');
     const envelope = object(body);
@@ -405,9 +458,13 @@ export class WebLoopbackDashboardTransport extends DashboardTransportBase implem
     return envelope['data'] ?? envelope['result'] ?? body;
   }
 
-  protected async invoke<T>(name: ToolName, args: Payload): Promise<T> {
+  protected async invoke<T>(
+    name: ToolName,
+    args: Payload,
+    options?: { readonly timeoutMs?: number },
+  ): Promise<T> {
     const [method, path] = endpoints[name];
-    return await this.request(method, path, args) as T;
+    return await this.request(method, path, args, options) as T;
   }
 
   private async startStream(generation: number): Promise<void> {

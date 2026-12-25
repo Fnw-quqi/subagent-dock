@@ -10,6 +10,11 @@ import {
 } from '../state-machine.js';
 
 export const NonEmptyStringSchema = z.string().regex(/\S/, 'Expected non-blank text');
+// 限制 Codex 模型标识：非空、不含控制字符且有效值不以 `-` 开头（防 CLI 参数注入）。
+export const CodexModelSlugSchema = NonEmptyStringSchema
+  .max(256, 'Model slug must be at most 256 characters')
+  .refine((value) => !/[\r\n\0]/.test(value), 'Model slug must not contain control characters')
+  .refine((value) => !value.trim().startsWith('-'), 'Model slug must not start with "-"');
 export const NonNegativeIntSchema = z.number().int().safe().nonnegative();
 export const PositiveIntSchema = z.number().int().safe().positive();
 export const TimestampSchema = z.string().datetime({ offset: true });
@@ -239,6 +244,11 @@ export const EngineProbeInfoSchema = z.object({
   resolved_bin: NonEmptyStringSchema.optional(),
   source: z.enum(['env', 'config', 'path', 'bundle', 'builtin', 'missing']),
   readonly_tier: ReadonlyTierSchema,
+  sandbox_verified: z.boolean().optional(),
+  sandbox_cached: z.boolean().optional(),
+  sandbox_probed_at: TimestampSchema.optional(),
+  sandbox_probe_model: CodexModelSlugSchema.optional(),
+  sandbox_warning: z.string().optional(),
   error: z.string().optional(),
 }).strict();
 
