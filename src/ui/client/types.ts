@@ -6,6 +6,7 @@ import type {
   AppJobActionType,
   AppJobLogsRequest,
   AppJobLogsResponse,
+  AppProbeEnginesRequest,
   AppProbeEnginesResponse,
   AppSaveConfigRequest,
   AppSaveConfigResponse,
@@ -51,6 +52,7 @@ export type {
   AppJobActionType,
   AppJobLogsRequest,
   AppJobLogsResponse,
+  AppProbeEnginesRequest,
   AppProbeEnginesResponse,
   AppSaveConfigRequest,
   AppSaveConfigResponse,
@@ -96,6 +98,8 @@ export const UI_MAX_LOG_ENTRIES = 512;
 export const UI_DEFAULT_LOG_LIMIT_BYTES = 32_768;
 export const UI_DAEMON_TOKEN_HEADER = 'x-sadock-token';
 export const UI_AUTOSAVE_DEBOUNCE_MS = 350;
+// Dual-round Codex sandbox conformance probes allow 120s per round; keep a 5-minute client ceiling.
+export const UI_SANDBOX_PROBE_TIMEOUT_MS = 300_000;
 
 export const ALL_JOB_STATUSES: readonly JobStatus[] = [
   'queued',
@@ -183,7 +187,7 @@ export interface IDashboardTransport {
   performJobAction(req: AppJobActionRequest): Promise<AppJobActionResponse>;
   fetchConfig(): Promise<AppConfigView>;
   saveConfig(req: AppSaveConfigRequest): Promise<AppSaveConfigResponse>;
-  probeEngines(): Promise<AppProbeEnginesResponse>;
+  probeEngines(req?: AppProbeEnginesRequest): Promise<AppProbeEnginesResponse>;
   subscribeLiveEvents(listener: (event: LiveStreamEvent) => void): () => void;
   openWorkspaceFile?(filePath: string): Promise<boolean>;
   canAttachHostContext?(): boolean;
@@ -269,6 +273,7 @@ export interface DashboardState {
   readonly configSaving: boolean;
   readonly autoSaveStatus: AutoSaveStatus;
   readonly probingEngines: boolean;
+  readonly verifyingSandbox: boolean;
   readonly configConflict: SettingsConflictState | null;
   readonly settingsTab: SettingsSubTab;
   readonly settingsSearch: string;
@@ -306,7 +311,8 @@ export interface IDashboardStore {
   resetConfigDraft(): void;
   saveConfigDraft(): Promise<boolean>;
   resolveConfigConflictReload(): Promise<void>;
-  probeEnginesNow(): Promise<void>;
+  probeEnginesNow(req?: AppProbeEnginesRequest): Promise<void>;
+  verifyCodexSandbox(codexModel?: string): Promise<boolean>;
   openModifiedFile(filePath: string): Promise<boolean>;
   canAttachHostContext(): boolean;
   attachToHostContext(label: string, text: string): Promise<boolean>;

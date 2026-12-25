@@ -7,6 +7,8 @@ import type {
   TokenUsageSummary,
 } from '../shared/index.js';
 
+export type { EngineProbeOptions } from '../shared/contracts.js';
+
 export interface DiscoveredBinaryInfo extends EngineProbeInfo {
   readonly binary_mtime_ms?: number | undefined;
 }

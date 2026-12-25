@@ -439,13 +439,17 @@ export class SadockOrchestrator implements IDaemonClient {
 
   async getDaemonInfo(): Promise<DaemonInfo> { return this.info(); }
 
-  private async discover(forceRefresh: boolean, includeModels: boolean) {
+  private async discover(forceRefresh: boolean, includeModels: boolean, request?: AppProbeEnginesRequest) {
     const result = new Map<InternalEngineKind, Discovery>();
     await Promise.all(Array.from(this.drivers, async ([kind, driver]) => {
       const options = { forceRefresh, binOverride: kind === 'mock' ? undefined : this.config.engines_bin[kind] };
       let probe: EngineProbeInfo;
       try {
-        probe = await driver.probe(options);
+        probe = await driver.probe(kind === 'codex' ? {
+          ...options,
+          verifySandbox: request?.verify_sandbox === true,
+          codexModel: request?.codex_model ?? this.config.codex.probe_model,
+        } : options);
       } catch (error) {
         probe = { engine: kind === 'mock' ? 'dsh' : kind, available: false, source: 'missing', readonly_tier: 3, error: messageOf(error) };
       }
@@ -477,7 +481,9 @@ export class SadockOrchestrator implements IDaemonClient {
     const mockTier = engine === 'mock' ? metadata?.readonly_tier : undefined;
     const mockChannel = engine === 'mock' ? metadata?.channel : undefined;
     const readonly_tier: ReadonlyTier = mockTier === 1 || mockTier === 2 || mockTier === 3 ? mockTier
-      : catalogDescriptor?.readonly_tier ?? discovery?.probe.readonly_tier ?? 3;
+      : engine === 'codex' && discovery?.probe.sandbox_verified !== undefined
+        ? discovery.probe.readonly_tier
+        : catalogDescriptor?.readonly_tier ?? discovery?.probe.readonly_tier ?? 3;
     const channel = typeof mockChannel === 'string' && mockChannel.trim() ? mockChannel
       : entry?.channel ?? catalogDescriptor?.channel ?? provider ?? (Object.hasOwn(this.config.channels, model) ? model : engine);
     const engineHasAllowlist = this.config.allowlist.some(item => item.engine === engine);
@@ -1874,9 +1880,9 @@ export class SadockOrchestrator implements IDaemonClient {
   }
 
   async appProbeEngines(raw: AppProbeEnginesRequest = {}): Promise<AppProbeEnginesResponse> {
-    parse(AppProbeEnginesInputSchema, raw);
+    const req = parse(AppProbeEnginesInputSchema, raw);
     await this.init();
-    const probed = await this.discover(true, false);
+    const probed = await this.discover(req.force_refresh ?? false, false, req);
     return this.request(() => {
       for (const [kind, info] of probed) this.discovery.set(kind, info);
       this.notify(undefined, 'engines_probed');

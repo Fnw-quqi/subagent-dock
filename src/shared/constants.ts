@@ -1,6 +1,6 @@
 export const PACKAGE_NAME = 'subagent-dock';
 export const CLI_NAME = 'sadock';
-export const VERSION = '0.1.0';
+export const VERSION = '0.1.1';
 
 export const DEFAULT_HOME_DIRNAME = '.subagent-dock';
 export const ENV_SADOCK_HOME = 'SADOCK_HOME';

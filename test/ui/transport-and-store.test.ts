@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { UiSafeConfigPatchSchema } from '../../src/shared/schemas/config.js';
 import { DashboardStore } from '../../src/ui/client/store.js';
 import {
+  AgyMcpDashboardTransport,
   DashboardTransportError,
   WebLoopbackDashboardTransport,
   stripLaunchCodeFromLocation,
@@ -9,14 +11,18 @@ import {
 import {
   UI_AUTOSAVE_DEBOUNCE_MS,
   UI_MAX_LOG_ENTRIES,
+  UI_SANDBOX_PROBE_TIMEOUT_MS,
   type AppConfigView,
   type AppJobLogsRequest,
   type AppJobLogsResponse,
+  type AppProbeEnginesRequest,
+  type AppProbeEnginesResponse,
   type AppSaveConfigRequest,
   type AppSnapshot,
   type AppThreadDetailRequest,
   type AppThreadDetailResponse,
   type DashboardLayoutMode,
+  type EngineProbeInfo,
   type IDashboardTransport,
   type JobLogEntry,
   type JobSummaryView,
@@ -797,4 +803,219 @@ test('web transport fetchThreadDetail authenticates the request and unwraps the 
   await assert.rejects(transport.fetchThreadDetail({ job_id: 'job-a', turn_offset: 2 }), { code: 'NOT_FOUND', status: 404 });
   assert.equal(requests.length, 3, 'auth exchange plus exactly one request per call');
   transport.dispose();
+});
+
+test('web transport probeEngines forwards verify_sandbox/force_refresh/codex_model and omits blank codex_model', async () => {
+  const probeCalls: Array<{ body: unknown; hasSignal: boolean }> = [];
+  const engines: EngineProbeInfo[] = [
+    {
+      engine: 'codex',
+      available: true,
+      source: 'path',
+      readonly_tier: 1,
+      sandbox_verified: true,
+      sandbox_cached: false,
+      sandbox_probed_at: '2026-01-01T00:00:00.000Z',
+      sandbox_probe_model: 'fast-model',
+    },
+  ];
+  const transport = new WebLoopbackDashboardTransport({
+    location: { hash: '#code=probe-code', pathname: '/', search: '' },
+    history: { replaceState: () => undefined },
+    eventSourceFactory: null,
+    fetchImpl: async (url, init) => {
+      if (url === '/auth/exchange') return response(200, { data: { token: 'probe-token' } });
+      if (url === '/api/v1/app/probe-engines') {
+        assert.equal(init.method, 'POST');
+        probeCalls.push({ body: JSON.parse(String(init.body)), hasSignal: init.signal !== undefined });
+        return response(200, { data: { engines } });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    },
+  });
+
+  await transport.connect();
+  const fastResult = await transport.probeEngines();
+  assert.equal(fastResult.engines.length, 1);
+
+  await transport.probeEngines({ verify_sandbox: true, force_refresh: true, codex_model: '  fast-model  ' });
+  await transport.probeEngines({ verify_sandbox: true, codex_model: '   ' });
+
+  assert.deepEqual(probeCalls, [
+    { body: {}, hasSignal: false },
+    { body: { verify_sandbox: true, force_refresh: true, codex_model: 'fast-model' }, hasSignal: true },
+    { body: { verify_sandbox: true }, hasSignal: true },
+  ]);
+  transport.dispose();
+});
+
+test('AGY MCP transport extends callServerTool timeout when verify_sandbox is true', async () => {
+  const calls: Array<{ params: unknown; options: unknown }> = [];
+  const engines: EngineProbeInfo[] = [
+    { engine: 'codex', available: true, source: 'path', readonly_tier: 1, sandbox_verified: true, sandbox_cached: false },
+  ];
+  const fakeApp = {
+    connect: async () => undefined,
+    close: async () => undefined,
+    getHostContext: () => undefined,
+    getHostCapabilities: () => undefined,
+    callServerTool: async (params: unknown, options?: unknown) => {
+      calls.push({ params, options });
+      return { isError: false, content: [], structuredContent: { engines } };
+    },
+  };
+  const transport = new AgyMcpDashboardTransport({ createApp: () => fakeApp as never });
+  await transport.connect();
+
+  await transport.probeEngines();
+  await transport.probeEngines({ verify_sandbox: true, force_refresh: true, codex_model: 'model-a' });
+
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0], {
+    params: { name: 'app_probe_engines', arguments: {} },
+    options: undefined,
+  });
+  assert.deepEqual(calls[1], {
+    params: {
+      name: 'app_probe_engines',
+      arguments: { verify_sandbox: true, force_refresh: true, codex_model: 'model-a' },
+    },
+    options: { timeout: UI_SANDBOX_PROBE_TIMEOUT_MS },
+  });
+  assert.ok(UI_SANDBOX_PROBE_TIMEOUT_MS >= 240_000, 'sandbox verification timeout must exceed 240s dual-round ceiling');
+  transport.dispose();
+});
+
+test('DashboardStore verifyCodexSandbox runs asynchronously without blocking actions, updates engines, and reports pass/degraded/error', async () => {
+  const probeCalls: Array<AppProbeEnginesRequest | undefined> = [];
+  const pendingProbe = deferred<AppProbeEnginesResponse>();
+  let mode: 'pending' | 'degraded' | 'throw' = 'pending';
+
+  const initialCodex: EngineProbeInfo = {
+    engine: 'codex',
+    available: true,
+    source: 'path',
+    readonly_tier: 3,
+    sandbox_verified: false,
+    sandbox_cached: false,
+  };
+  const verifiedCodex: EngineProbeInfo = {
+    engine: 'codex',
+    available: true,
+    source: 'path',
+    readonly_tier: 1,
+    sandbox_verified: true,
+    sandbox_cached: false,
+    sandbox_probed_at: '2026-01-01T10:00:00.000Z',
+    sandbox_probe_model: 'fast-model',
+  };
+  const degradedCodex: EngineProbeInfo = {
+    engine: 'codex',
+    available: true,
+    source: 'path',
+    readonly_tier: 3,
+    sandbox_verified: false,
+    sandbox_cached: false,
+    sandbox_probed_at: '2026-01-01T10:05:00.000Z',
+    sandbox_warning: 'Probe timed out on round 2',
+  };
+
+  const store = new DashboardStore(fakeTransport({
+    fetchConfig: async () => ({ config: config(1, 4), engines: [initialCodex] } as unknown as AppConfigView),
+    probeEngines: async (req) => {
+      probeCalls.push(req);
+      if (mode === 'pending') return pendingProbe.promise;
+      if (mode === 'degraded') return { engines: [degradedCodex] };
+      throw new Error('daemon socket reset');
+    },
+  }));
+
+  await store.loadConfig();
+  assert.equal(store.getState().verifyingSandbox, false);
+
+  const running = store.verifyCodexSandbox(' fast-model ');
+  assert.equal(store.getState().verifyingSandbox, true);
+  assert.equal(store.getState().probingEngines, false, 'sandbox verify keeps independent async flag');
+  assert.equal(store.getState().actionInFlight, null, 'sandbox verify must not block job/breaker actions');
+  assert.equal(await store.verifyCodexSandbox('model-b'), false, 'duplicate concurrent verify calls are ignored');
+  assert.equal(probeCalls.length, 1);
+
+  pendingProbe.resolve({ engines: [verifiedCodex] });
+  assert.equal(await running, true);
+  assert.equal(store.getState().verifyingSandbox, false);
+  assert.deepEqual(store.getState().configView?.engines, [verifiedCodex]);
+  assert.deepEqual(store.getState().actionFeedback, { ok: true, message: 'verify_sandbox_passed' });
+  assert.deepEqual(probeCalls[0], { verify_sandbox: true, force_refresh: true, codex_model: 'fast-model' });
+
+  mode = 'degraded';
+  assert.equal(await store.verifyCodexSandbox('   '), false);
+  assert.deepEqual(probeCalls[1], { verify_sandbox: true, force_refresh: true });
+  assert.deepEqual(store.getState().configView?.engines, [degradedCodex]);
+  assert.deepEqual(store.getState().actionFeedback, { ok: false, message: 'Probe timed out on round 2' });
+
+  mode = 'throw';
+  assert.equal(await store.verifyCodexSandbox(), false);
+  assert.equal(store.getState().verifyingSandbox, false);
+  assert.deepEqual(store.getState().actionFeedback, { ok: false, message: 'daemon socket reset' });
+  store.stop();
+});
+
+test('DashboardStore codex.probe_model saves trimmed values and emits probe_model: null when cleared', async () => {
+  const savedRequests: AppSaveConfigRequest[] = [];
+  let current: UiSafeConfig = {
+    ...config(1, 4),
+    codex: { default_mode: 'exec', probe_model: 'model-a' },
+  };
+
+  const store = new DashboardStore(fakeTransport({
+    fetchConfig: async () => ({ config: current, engines: [] } as unknown as AppConfigView),
+    saveConfig: async (req) => {
+      // Every emitted patch must satisfy the Wave 1 Zod contract strictly.
+      UiSafeConfigPatchSchema.parse(req.patch);
+      savedRequests.push(req);
+      const nextCodex = { ...current.codex, ...req.patch.codex };
+      if (nextCodex.probe_model === null) delete nextCodex.probe_model;
+      current = {
+        ...current,
+        config_version: current.config_version + 1,
+        codex: nextCodex as UiSafeConfig['codex'],
+      };
+      return { config: current };
+    },
+  }));
+
+  await store.loadConfig();
+  // Clearing an existing probe_model to empty string must send probe_model: null.
+  store.updateConfigDraft((draft) => ({
+    ...draft,
+    codex: { ...draft.codex, probe_model: '' },
+  }));
+  assert.equal(store.getState().configDirty, true);
+  assert.equal(await store.saveConfigDraft(), true);
+  assert.deepEqual(savedRequests[0]?.patch, {
+    codex: { default_mode: 'exec', probe_model: null },
+  });
+  assert.equal(store.getState().configDraft?.codex.probe_model, undefined);
+
+  // Typing spaces when already unset must stay clean and never trigger an empty-string save.
+  store.updateConfigDraft((draft) => ({
+    ...draft,
+    codex: { ...draft.codex, probe_model: '   ' },
+  }));
+  assert.equal(store.getState().configDirty, false);
+  assert.equal(await store.saveConfigDraft(), true);
+  assert.equal(savedRequests.length, 1);
+
+  // Setting a non-blank value trims whitespace before saving.
+  store.updateConfigDraft((draft) => ({
+    ...draft,
+    codex: { ...draft.codex, probe_model: '  fast-model  ' },
+  }));
+  assert.equal(store.getState().configDirty, true);
+  assert.equal(await store.saveConfigDraft(), true);
+  assert.deepEqual(savedRequests[1]?.patch, {
+    codex: { default_mode: 'exec', probe_model: 'fast-model' },
+  });
+  assert.equal(store.getState().configDraft?.codex.probe_model, 'fast-model');
+  store.stop();
 });

@@ -453,3 +453,30 @@ test('ResilientDaemonClient reconnects once on UNAUTHORIZED when daemon rotates 
     await rig.dispose();
   }
 });
+
+test('HTTP sandbox verification honors config and overrides outside the task pool', async (t) => {
+  const rig = createRig();
+  t.after(() => rig.dispose());
+  const calls: { model?: string | undefined; refresh?: boolean | undefined }[] = [];
+  const handle = await rig.start({ idleShutdownMs: LONG_IDLE_MS, drivers: { codex: {
+    engine: 'codex',
+    async probe(options) {
+      if (options?.verifySandbox) calls.push({ model: options.codexModel, refresh: options.forceRefresh });
+      return { engine: 'codex', available: true, source: 'path', readonly_tier: 1,
+        sandbox_verified: options?.verifySandbox === true, sandbox_probe_model: options?.codexModel };
+    },
+    async listModels() { return { models: [], non_allowlisted_summary: [] }; },
+    async spawnAttempt() { throw new Error('unexpected task'); },
+  } } });
+  const client = rig.client(handle);
+  const { config } = await client.appGetConfig();
+  await client.appSaveConfig({ config_version: config.config_version, patch: { codex: { probe_model: 'relay/model-a' } } });
+  await client.appProbeEngines({});
+  await client.appProbeEngines({ force_refresh: true });
+  assert.equal(calls.length, 0);
+  const live = await client.appProbeEngines({ verify_sandbox: true });
+  assert.equal(live.engines[0]?.sandbox_probe_model, 'relay/model-a');
+  await client.appProbeEngines({ verify_sandbox: true, force_refresh: false, codex_model: 'provider-a/fast-1' });
+  assert.deepEqual(calls, [{ model: 'relay/model-a', refresh: false }, { model: 'provider-a/fast-1', refresh: false }]);
+  assert.equal((await client.appSnapshot()).slots.active, 0);
+});

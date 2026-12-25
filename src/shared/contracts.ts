@@ -295,9 +295,16 @@ export interface EngineModelCatalog {
   readonly non_allowlisted_summary: readonly string[];
 }
 
+export interface EngineProbeOptions {
+  readonly forceRefresh?: boolean;
+  readonly binOverride?: string | undefined;
+  readonly verifySandbox?: boolean;
+  readonly codexModel?: string | undefined;
+}
+
 export interface IEngineDriver {
   readonly engine: InternalEngineKind;
-  probe(options?: { forceRefresh?: boolean; binOverride?: string | undefined }): Promise<EngineProbeInfo>;
+  probe(options?: EngineProbeOptions): Promise<EngineProbeInfo>;
   listModels(options?: { forceRefresh?: boolean; binOverride?: string | undefined }): Promise<EngineModelCatalog>;
   spawnAttempt(ctx: EngineAttemptContext): Promise<RunningAttemptHandle>;
 }

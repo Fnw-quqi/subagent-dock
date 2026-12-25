@@ -147,6 +147,15 @@ test('dry-run returns the full plan and preview with zero disk side effects', as
       assert.ok(action.previewDiff.trim().length > 0, action.path);
     }
     assert.ok(plan.summaryLines.some((line) => line.includes('zero files written')));
+    const warnings = plan.summaryLines.filter((line) => line.startsWith('[DEPRECATION]'));
+    assert.match(warnings.join(' '), /将移除.*will remove/);
+    for (const term of ['v0.2.0', '--host=codex', '--host=dsh', 'dsh-plugin-subagent-dock', 'mcp_config.json']) {
+      assert.ok(warnings.every((line) => line.includes(term)));
+    }
+    for (const host of ['agy', 'codex', 'dsh'] as const) {
+      const single = await runSadockSetup({ dryRun: true, paths: fx.paths, hosts: [host] });
+      assert.equal(single.summaryLines.some((line) => line.startsWith('[DEPRECATION]')), host !== 'agy');
+    }
     assert.deepEqual(snapshotTree(fx.root), before);
   } finally {
     rmSync(fx.root, { recursive: true, force: true });

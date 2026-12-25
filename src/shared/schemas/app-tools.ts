@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   ChannelHealthViewSchema,
+  CodexModelSlugSchema,
   DaemonInfoSchema,
   EngineKindSchema,
   EngineProbeInfoSchema,
@@ -100,7 +101,11 @@ export const AppSaveConfigOutputSchema = z.object({
   backup_path: z.string().optional(),
 }).strict();
 
-export const AppProbeEnginesInputSchema = z.object({}).strict();
+export const AppProbeEnginesInputSchema = z.object({
+  verify_sandbox: z.boolean().optional(),
+  force_refresh: z.boolean().optional(),
+  codex_model: CodexModelSlugSchema.optional(),
+}).strict();
 export const AppProbeEnginesOutputSchema = z.object({ engines: z.array(EngineProbeInfoSchema) }).strict();
 
 export const APP_TOOL_SCHEMAS = {

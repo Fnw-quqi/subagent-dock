@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import {
   AbsolutePathSchema,
   CLI_NAME,
+  CodexModelSlugSchema,
   DashboardUrlSchema,
   EngineKindSchema,
   HOST_KINDS,
@@ -510,6 +511,7 @@ async function runConfigCommand(
   let homeDir: string | undefined;
   let clearFlag = false;
   let verifySandboxFlag = false;
+  let codexModel: string | undefined;
   let helpFlag = false;
   const positional: string[] = [];
 
@@ -525,6 +527,17 @@ async function runConfigCommand(
     }
     if (token === '--verify-sandbox') {
       verifySandboxFlag = true;
+      continue;
+    }
+    if (token === '--codex-model' || token.startsWith('--codex-model=')) {
+      const extracted = extractOptionValue(args, i, '--codex-model');
+      const value = extracted.value;
+      if (value === undefined || !CodexModelSlugSchema.safeParse(value).success) {
+        stderr(extracted.error ?? 'Invalid value for --codex-model.');
+        return 1;
+      }
+      codexModel = value.trim();
+      i = extracted.nextIndex;
       continue;
     }
     if (token === '--home' || token.startsWith('--home=')) {
@@ -549,7 +562,7 @@ async function runConfigCommand(
   const usage = [
     `Usage / 用法:`,
     `  ${CLI_NAME} config show [--home=<dir>]`,
-    `  ${CLI_NAME} config probe [--verify-sandbox] [--home=<dir>]`,
+    `  ${CLI_NAME} config probe [--verify-sandbox] [--codex-model=<slug>] [--home=<dir>]`,
     `  ${CLI_NAME} config set-bin <dsh|codex> <absPath|--clear> [--home=<dir>]`,
   ].join('\n');
 
@@ -559,6 +572,10 @@ async function runConfigCommand(
   }
 
   const action = positional[0];
+  if (codexModel !== undefined && action !== 'probe') {
+    stderr('--codex-model is only valid for config probe.');
+    return 1;
+  }
   if (action === undefined) {
     stderr(`${CLI_NAME} config: 缺少子动作（show | probe | set-bin） / Missing action (show | probe | set-bin).\n${usage}`);
     return 1;
@@ -586,11 +603,13 @@ async function runConfigCommand(
     const config = await store.load();
     const drivers = createDefaultEngineDrivers({
       homeDir: homePaths.homeDir,
-      runCodexConformanceOnProbe: verifySandboxFlag,
     });
     const [dshProbe, codexProbe] = await Promise.all([
       drivers.dsh.probe({ forceRefresh: true, binOverride: config.engines_bin.dsh }),
-      drivers.codex.probe({ forceRefresh: true, binOverride: config.engines_bin.codex }),
+      drivers.codex.probe({
+        forceRefresh: true, binOverride: config.engines_bin.codex,
+        verifySandbox: verifySandboxFlag, codexModel: codexModel ?? config.codex.probe_model,
+      }),
     ]);
     stdout(JSON.stringify({ engines: [dshProbe, codexProbe] }, null, 2));
     return 0;
